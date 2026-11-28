@@ -45,9 +45,7 @@ impl Track {
         self.track_number = self.track_number.or(other.track_number);
         self.disc_number = self.disc_number.or(other.disc_number);
         for alt in other.alt_ids {
-            if !alt.is_empty() && alt != self.id && !self.alt_ids.contains(&alt) {
-                self.alt_ids.push(alt);
-            }
+            push_alt_id(&mut self.alt_ids, &self.id, alt);
         }
     }
 
@@ -57,6 +55,12 @@ impl Track {
             .as_deref()?
             .get(..4)
             .map(ToOwned::to_owned)
+    }
+}
+
+pub(crate) fn push_alt_id(alt_ids: &mut Vec<String>, primary_id: &str, candidate: String) {
+    if !candidate.is_empty() && candidate != primary_id && !alt_ids.contains(&candidate) {
+        alt_ids.push(candidate);
     }
 }
 

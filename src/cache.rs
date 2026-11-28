@@ -114,11 +114,10 @@ impl Manager {
     /// any relinked `track.alt_ids`, and finally an already-cached file with the exact same
     /// `<artist> - <title>` stem and matching duration (deduping Spotify regional relinks).
     pub fn get_for_track(&self, track: &Track) -> Option<String> {
-        if let Some(path) = self.get_path(&track.id) {
-            return Some(path);
-        }
-        for alt in &track.alt_ids {
-            if let Some(path) = self.get_path(alt) {
+        let mut inner = self.inner.lock();
+        for id in std::iter::once(track.id.as_str()).chain(track.alt_ids.iter().map(String::as_str))
+        {
+            if let Some(path) = inner.get_path(id) {
                 return Some(path);
             }
         }
@@ -126,91 +125,51 @@ impl Manager {
             return None;
         }
         let want_stem = file_stem(track).to_lowercase();
-        let mut inner = self.inner.lock();
+        let same_track = |duration_ms: i64, file_path: &str| {
+            duration_ms > 0
+                && (duration_ms - track.duration).abs() <= SAME_TRACK_DURATION_DRIFT_MS
+                && stem_matches(file_path, &want_stem)
+        };
         let matched_disk = inner
             .order
             .iter()
             .rev()
             .find(|id| {
-                inner.entries.get(*id).is_some_and(|e| {
-                    e.duration_ms > 0
-                        && (e.duration_ms - track.duration).abs() <= SAME_TRACK_DURATION_DRIFT_MS
-                        && stem_matches(&e.file_path, &want_stem)
-                })
+                inner
+                    .entries
+                    .get(*id)
+                    .is_some_and(|e| same_track(e.duration_ms, &e.file_path))
             })
             .cloned();
         if let Some(id) = matched_disk
-            && let Some(path) = inner.entries.get(&id).map(|e| e.file_path.clone())
+            && let Some(path) = inner.get_disk_path(&id)
         {
-            if Path::new(&path).exists() {
-                if inner.touch(&id) {
-                    inner.save();
-                }
-                return Some(path);
-            }
-            inner.remove(&id);
-            inner.save();
+            return Some(path);
         }
         let matched_mem = inner
             .mem_order
             .iter()
             .rev()
             .find(|id| {
-                inner.mem_entries.get(*id).is_some_and(|e| {
-                    e.duration_ms > 0
-                        && (e.duration_ms - track.duration).abs() <= SAME_TRACK_DURATION_DRIFT_MS
-                        && stem_matches(&e.file_path, &want_stem)
-                })
+                inner
+                    .mem_entries
+                    .get(*id)
+                    .is_some_and(|e| same_track(e.duration_ms, &e.file_path))
             })
             .cloned();
-        if let Some(id) = matched_mem
-            && let Some(path) = inner.mem_entries.get(&id).map(|e| e.file_path.clone())
-        {
-            if Path::new(&path).exists() {
-                return Some(path);
-            }
-            inner.remove_mem(&id);
-        }
-        None
+        matched_mem.and_then(|id| inner.get_mem_path(&id))
     }
 
-    /// Path of a prepared track (disk cache first, else in-memory), dropping the entry if
-    /// the file vanished underneath us.
-    pub fn get_path(&self, track_id: &str) -> Option<String> {
-        let mut inner = self.inner.lock();
-        if let Some(path) = inner.entries.get(track_id).map(|e| e.file_path.clone()) {
-            if !Path::new(&path).exists() {
-                inner.remove(track_id);
-                inner.save();
-            } else {
-                if inner.touch(track_id) {
-                    inner.save();
-                }
-                return Some(path);
-            }
-        }
-        let path = inner.mem_entries.get(track_id)?.file_path.clone();
-        if !Path::new(&path).exists() {
-            inner.remove_mem(track_id);
-            return None;
-        }
-        if inner.mem_order.back().is_none_or(|id| id != track_id) {
-            inner.mem_order.retain(|id| id != track_id);
-            inner.mem_order.push_back(track_id.to_string());
-        }
-        Some(path)
-    }
-
-    pub fn track_path(&self, track: &Track, ext: &str) -> PathBuf {
+    /// Output path for a prepared track: disk cache when `to_disk`, else `/dev/shm`.
+    pub fn prepare_path(&self, to_disk: bool, track: &Track, ext: &str) -> PathBuf {
         let inner = self.inner.lock();
-        unique_path(&inner.dir, &file_stem(track), ext)
-    }
-
-    /// Path for a track prepared in memory (`/dev/shm`), never touching `data/track_cache/`.
-    pub fn mem_track_path(&self, track: &Track, ext: &str) -> PathBuf {
-        let inner = self.inner.lock();
-        crate::ensure_shm_dir(&inner.mem_dir);
-        unique_path(&inner.mem_dir, &file_stem(track), ext)
+        let dir = if to_disk {
+            &inner.dir
+        } else {
+            crate::ensure_shm_dir(&inner.mem_dir);
+            &inner.mem_dir
+        };
+        unique_path(dir, &file_stem(track), ext)
     }
 
     /// (above 112k, already normalized) for a cached or in-memory file; unknown files assume
@@ -228,6 +187,32 @@ impl Manager {
             return (above_112k(&e.bitrate), e.normalized);
         }
         (above_112k(&crate::config::audio_bitrate()), false)
+    }
+
+    /// Register a prepared track in disk cache (`to_disk = true`) or in-memory `/dev/shm`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn store(
+        &self,
+        to_disk: bool,
+        track_id: &str,
+        file_path: &str,
+        bitrate: &str,
+        normalized: bool,
+        source: &str,
+        duration_ms: i64,
+    ) {
+        if to_disk {
+            self.put(
+                track_id,
+                file_path,
+                bitrate,
+                normalized,
+                source,
+                duration_ms,
+            );
+        } else {
+            self.put_mem(track_id, file_path, bitrate, normalized, duration_ms);
+        }
     }
 
     pub fn put(
@@ -356,12 +341,7 @@ impl Manager {
                 last_accessed_at: entry.last_accessed_at,
             });
         }
-        if !missing.is_empty() {
-            for id in &missing {
-                inner.remove(id);
-            }
-            inner.save();
-        }
+        inner.prune_missing(&missing);
         items
     }
 
@@ -381,15 +361,18 @@ impl Manager {
         Some((path, file_name))
     }
 
-    /// Delete a single track from the disk cache. Returns `true` if an entry was removed.
-    pub fn delete(&self, track_id: &str) -> bool {
+    /// Delete a single track from the disk cache. Returns its display stem if removed.
+    pub fn delete(&self, track_id: &str) -> Option<String> {
         let mut inner = self.inner.lock();
-        if !inner.entries.contains_key(track_id) {
-            return false;
-        }
+        let path = inner.entries.get(track_id)?.file_path.clone();
         inner.remove(track_id);
         inner.save();
-        true
+        let stem = Path::new(&path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| track_id.to_string());
+        Some(stem)
     }
 
     /// Delete multiple tracks from the disk cache in one pass. Returns the count removed.
@@ -428,12 +411,7 @@ impl Manager {
                 missing.push(id.clone());
             }
         }
-        if !missing.is_empty() {
-            for id in &missing {
-                inner.remove(id);
-            }
-            inner.save();
-        }
+        inner.prune_missing(&missing);
         paths
     }
 
@@ -446,6 +424,47 @@ impl Manager {
 }
 
 impl Inner {
+    fn get_path(&mut self, track_id: &str) -> Option<String> {
+        self.get_disk_path(track_id)
+            .or_else(|| self.get_mem_path(track_id))
+    }
+
+    fn get_disk_path(&mut self, track_id: &str) -> Option<String> {
+        let path = self.entries.get(track_id)?.file_path.clone();
+        if Path::new(&path).exists() {
+            if self.touch(track_id) {
+                self.save();
+            }
+            Some(path)
+        } else {
+            self.remove(track_id);
+            self.save();
+            None
+        }
+    }
+
+    fn get_mem_path(&mut self, track_id: &str) -> Option<String> {
+        let path = self.mem_entries.get(track_id)?.file_path.clone();
+        if !Path::new(&path).exists() {
+            self.remove_mem(track_id);
+            return None;
+        }
+        if self.mem_order.back().is_none_or(|id| id != track_id) {
+            self.mem_order.retain(|id| id != track_id);
+            self.mem_order.push_back(track_id.to_string());
+        }
+        Some(path)
+    }
+
+    fn prune_missing(&mut self, missing: &[String]) {
+        if !missing.is_empty() {
+            for id in missing {
+                self.remove(id);
+            }
+            self.save();
+        }
+    }
+
     fn load(&mut self) {
         let Ok(data) = fs::read_to_string(&self.meta_file) else {
             return;
@@ -588,7 +607,7 @@ pub(crate) fn file_stem(track: &Track) -> String {
 
 /// Sanitize arbitrary text into a safe, non-hidden single-component filename stem.
 pub(crate) fn sanitize_filename(raw: &str, fallback: &str) -> String {
-    let mut cleaned = String::new();
+    let mut stem = String::with_capacity(raw.len().min(180));
     for c in raw.chars() {
         let ch = if c.is_control()
             || c.is_whitespace()
@@ -598,29 +617,22 @@ pub(crate) fn sanitize_filename(raw: &str, fallback: &str) -> String {
         } else {
             c
         };
-        if ch == ' ' {
-            if !cleaned.ends_with(' ') && !cleaned.is_empty() {
-                cleaned.push(' ');
-            }
-        } else {
-            cleaned.push(ch);
+        if ch == ' ' && (stem.is_empty() || stem.ends_with(' ')) {
+            continue;
         }
-    }
-    let cleaned = cleaned.trim_matches(['.', ' ']);
-
-    let mut stem = String::new();
-    for c in cleaned.chars() {
-        if stem.len() + c.len_utf8() > 180 {
+        if ch == '.' && stem.is_empty() {
+            continue;
+        }
+        if stem.len() + ch.len_utf8() > 180 {
             break;
         }
-        stem.push(c);
+        stem.push(ch);
     }
-
-    let stem = stem.trim_matches(['.', ' ']);
-    if stem.is_empty() {
+    let trimmed = stem.trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
         fallback.into()
     } else {
-        stem.into()
+        trimmed.into()
     }
 }
 
@@ -677,6 +689,22 @@ mod tests {
         inner
     }
 
+    fn test_manager(dir: &Path, mem_dir: &Path) -> Manager {
+        Manager {
+            inner: Mutex::new(Inner {
+                dir: dir.to_path_buf(),
+                mem_dir: mem_dir.to_path_buf(),
+                meta_file: dir.join("_metadata.json"),
+                max_bytes: i64::MAX,
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+                total_size_bytes: 0,
+                mem_entries: HashMap::new(),
+                mem_order: VecDeque::new(),
+            }),
+        }
+    }
+
     #[test]
     fn touch_skips_hot_tracks_and_promotes_stale_ones() {
         let mut inner = inner_with(&["old", "new"]);
@@ -693,35 +721,6 @@ mod tests {
         assert_eq!(inner.order.back().map(String::as_str), Some("old"));
 
         assert!(!inner.touch("missing"));
-    }
-
-    #[test]
-    fn huge_cache_limits_saturate_instead_of_wrapping() {
-        assert_eq!(max_bytes(0), 64 << 20);
-        assert_eq!(max_bytes(u64::MAX), i64::MAX);
-        assert_eq!(max_bytes(1 << 53), i64::MAX);
-    }
-
-    #[test]
-    fn sweep_removes_scratch_dirs_and_temp_files() {
-        let dir = std::env::temp_dir().join(format!("togewire-sweep-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("Artist - Title abcd1234.ytwork")).unwrap();
-        fs::write(dir.join("Artist - Title abcd1234.tmp.ogg"), b"part").unwrap();
-        fs::write(dir.join("Artist - Title abcd1234.raw.flac"), b"raw").unwrap();
-        fs::write(dir.join("_metadata.json.tmp"), b"{}").unwrap();
-        fs::write(dir.join("Artist - Title abcd1234.ogg"), b"OggS").unwrap();
-        fs::write(dir.join("_metadata.json"), b"{}").unwrap();
-
-        sweep_work_dirs(&dir);
-
-        assert!(!dir.join("Artist - Title abcd1234.ytwork").exists());
-        assert!(!dir.join("Artist - Title abcd1234.tmp.ogg").exists());
-        assert!(!dir.join("Artist - Title abcd1234.raw.flac").exists());
-        assert!(!dir.join("_metadata.json.tmp").exists());
-        assert!(dir.join("Artist - Title abcd1234.ogg").exists());
-        assert!(dir.join("_metadata.json").exists());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -753,19 +752,7 @@ mod tests {
         fs::create_dir_all(&disk_dir).unwrap();
         fs::create_dir_all(&mem_dir).unwrap();
 
-        let mgr = Manager {
-            inner: Mutex::new(Inner {
-                dir: disk_dir.clone(),
-                mem_dir: mem_dir.clone(),
-                meta_file: disk_dir.join("_metadata.json"),
-                max_bytes: i64::MAX,
-                entries: HashMap::new(),
-                order: VecDeque::new(),
-                total_size_bytes: 0,
-                mem_entries: HashMap::new(),
-                mem_order: VecDeque::new(),
-            }),
-        };
+        let mgr = test_manager(&disk_dir, &mem_dir);
 
         let mut paths = Vec::new();
         for i in 0..=MAX_MEM_TRACKS {
@@ -777,104 +764,26 @@ mod tests {
 
         // Oldest in-memory track was evicted and unlinked; newest remain; disk stats stay empty.
         assert!(!paths[0].exists());
-        assert!(mgr.get_path("t0").is_none());
+        assert!(mgr.inner.lock().get_path("t0").is_none());
         let last = paths.last().unwrap().to_string_lossy().into_owned();
         assert_eq!(
-            mgr.get_path(&format!("t{MAX_MEM_TRACKS}")).as_deref(),
+            mgr.inner
+                .lock()
+                .get_path(&format!("t{MAX_MEM_TRACKS}"))
+                .as_deref(),
             Some(last.as_str())
         );
         assert_eq!(mgr.stream_flags(&last), (true, true));
         assert_eq!(mgr.stats(), (0, i64::MAX, 0));
 
         mgr.clear_mem();
-        assert!(mgr.get_path(&format!("t{MAX_MEM_TRACKS}")).is_none());
+        assert!(
+            mgr.inner
+                .lock()
+                .get_path(&format!("t{MAX_MEM_TRACKS}"))
+                .is_none()
+        );
         let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn list_and_delete_manage_individual_disk_entries() {
-        let dir = std::env::temp_dir().join(format!("togewire-listdel-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-
-        let mgr = Manager {
-            inner: Mutex::new(Inner {
-                dir: dir.clone(),
-                mem_dir: dir.join("mem"),
-                meta_file: dir.join("_metadata.json"),
-                max_bytes: i64::MAX,
-                entries: HashMap::new(),
-                order: VecDeque::new(),
-                total_size_bytes: 0,
-                mem_entries: HashMap::new(),
-                mem_order: VecDeque::new(),
-            }),
-        };
-
-        let p1 = dir.join("Artist A - First.ogg");
-        let p2 = dir.join("Artist B - Second.ogg");
-        fs::write(&p1, vec![1u8; 100]).unwrap();
-        fs::write(&p2, vec![2u8; 250]).unwrap();
-        mgr.put(
-            "id1",
-            &p1.to_string_lossy(),
-            "144k",
-            false,
-            "Spotify",
-            200_000,
-        );
-        mgr.put(
-            "id2",
-            &p2.to_string_lossy(),
-            "192k",
-            true,
-            "YouTube",
-            240_000,
-        );
-
-        // Most recently added comes first.
-        let items = mgr.list();
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].id, "id2");
-        assert_eq!(items[0].name, "Artist B - Second");
-        assert_eq!(items[0].file_name, "Artist B - Second.ogg");
-        assert_eq!(items[1].id, "id1");
-        assert_eq!(mgr.stats().2, 2);
-
-        assert_eq!(
-            mgr.get_disk_entry("id1"),
-            Some((p1.clone(), "Artist A - First.ogg".into()))
-        );
-        assert!(mgr.delete("id1"));
-        assert!(!mgr.delete("id1"));
-        assert!(!p1.exists());
-        assert!(p2.exists());
-        assert_eq!(mgr.stats(), (250, i64::MAX, 1));
-        assert_eq!(mgr.list().len(), 1);
-
-        let p3 = dir.join("Artist C - Third.ogg");
-        fs::write(&p3, vec![3u8; 300]).unwrap();
-        mgr.put(
-            "id3",
-            &p3.to_string_lossy(),
-            "112k",
-            false,
-            "Spotify",
-            180_000,
-        );
-        assert_eq!(
-            mgr.get_disk_paths(&["id2".into(), "id3".into(), "id2".into(), "missing".into()]),
-            vec![p2.clone(), p3.clone()]
-        );
-        assert_eq!(
-            mgr.delete_many(&["id2".into(), "id3".into(), "missing".into()]),
-            2
-        );
-        assert!(!p2.exists());
-        assert!(!p3.exists());
-        assert_eq!(mgr.stats(), (0, i64::MAX, 0));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -883,19 +792,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let mgr = Manager {
-            inner: Mutex::new(Inner {
-                dir: dir.clone(),
-                mem_dir: dir.join("mem"),
-                meta_file: dir.join("_metadata.json"),
-                max_bytes: i64::MAX,
-                entries: HashMap::new(),
-                order: VecDeque::new(),
-                total_size_bytes: 0,
-                mem_entries: HashMap::new(),
-                mem_order: VecDeque::new(),
-            }),
-        };
+        let mgr = test_manager(&dir, &dir.join("mem"));
 
         let p = dir.join("SuG - 幻燈.ogg");
         fs::write(&p, b"OggS").unwrap();

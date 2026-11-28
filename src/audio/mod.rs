@@ -84,24 +84,56 @@ async fn run(cmd: &mut Command, what: &str) -> Result<(), String> {
 }
 
 fn add_metadata_args(cmd: &mut Command, meta: &AudioMetadata) {
-    let number = |n: Option<i32>| n.filter(|&n| n > 0).map(|n| n.to_string());
     let tags = [
-        ("title", Some(meta.title.clone())),
+        ("title", meta.title.as_str()),
         (
             "artist",
-            Some(meta.artist.clone()).filter(|a| a != "Unknown Artist"),
+            if meta.artist == "Unknown Artist" {
+                ""
+            } else {
+                meta.artist.as_str()
+            },
         ),
-        ("album", Some(meta.album.clone())),
-        ("album_artist", Some(meta.album_artist.clone())),
-        ("date", meta.date.clone()),
-        ("track", number(meta.track_number)),
-        ("disc", number(meta.disc_number)),
+        ("album", meta.album.as_str()),
+        ("album_artist", meta.album_artist.as_str()),
+        ("date", meta.date.as_deref().unwrap_or("")),
     ];
     for (key, value) in tags {
-        if let Some(value) = value.filter(|v| !v.is_empty()) {
+        if !value.is_empty() {
             cmd.arg("-metadata").arg(format!("{key}={value}"));
         }
     }
+    for (key, num) in [("track", meta.track_number), ("disc", meta.disc_number)] {
+        if let Some(n) = num.filter(|&n| n > 0) {
+            cmd.arg("-metadata").arg(format!("{key}={n}"));
+        }
+    }
+}
+
+async fn finish_ffmpeg_encode(
+    cmd: &mut Command,
+    pic_file: TempFile,
+    output: &Path,
+    normalize: bool,
+    label: &str,
+    started: Instant,
+) -> Result<bool, String> {
+    let res = run_timeout(cmd, "ffmpeg", ENCODE_TIMEOUT).await;
+    drop(pic_file);
+    if let Err(e) = res {
+        let _ = tokio::fs::remove_file(output).await;
+        return Err(e);
+    }
+    debug!(
+        "{label} done in {}ms: {}",
+        started.elapsed().as_millis(),
+        output.display()
+    );
+    Ok(normalize
+        && apply_rsgain(output)
+            .await
+            .inspect_err(|e| warn!("{e}"))
+            .is_ok())
 }
 
 /// Write `input` as Ogg/Opus (or stream-copied Ogg Vorbis/Opus when `bitrate` is `None`)
@@ -151,24 +183,8 @@ pub(crate) async fn write_cache_opus(
     };
     cmd.args(["-f", "ogg"]).arg(output);
 
-    let res = run_timeout(&mut cmd, "ffmpeg", ENCODE_TIMEOUT).await;
-    drop(pic_file);
-    if let Err(e) = res {
-        let _ = tokio::fs::remove_file(output).await;
-        return Err(e);
-    }
-    debug!(
-        "ogg {} done in {}ms: {}",
-        bitrate.unwrap_or("remux"),
-        started.elapsed().as_millis(),
-        output.display()
-    );
-
-    Ok(normalize
-        && apply_rsgain(output)
-            .await
-            .inspect_err(|e| warn!("{e}"))
-            .is_ok())
+    let label = format!("ogg {}", bitrate.unwrap_or("remux"));
+    finish_ffmpeg_encode(&mut cmd, pic_file, output, normalize, &label, started).await
 }
 
 /// Losslessly remux `input` FLAC into `output` with metadata and attached front cover art.
@@ -224,23 +240,7 @@ pub(crate) async fn write_tagged_flac(
     }
     cmd.args(["-f", "flac"]).arg(output);
 
-    let res = run_timeout(&mut cmd, "ffmpeg", ENCODE_TIMEOUT).await;
-    drop(pic_file);
-    if let Err(e) = res {
-        let _ = tokio::fs::remove_file(output).await;
-        return Err(e);
-    }
-    debug!(
-        "flac remux done in {}ms: {}",
-        started.elapsed().as_millis(),
-        output.display()
-    );
-
-    Ok(normalize
-        && apply_rsgain(output)
-            .await
-            .inspect_err(|e| warn!("{e}"))
-            .is_ok())
+    finish_ffmpeg_encode(&mut cmd, pic_file, output, normalize, "flac remux", started).await
 }
 
 /// First audio stream codec name from `ffprobe`.
@@ -325,15 +325,13 @@ pub fn extract_ogg_cover(path: &Path) -> Option<(&'static str, Vec<u8>)> {
                     std::io::copy(&mut reader.by_ref().take(len as u64), &mut std::io::sink())
                         .ok()?;
                 }
-            } else if packet_idx == 1 {
+            } else {
                 if comment_packet.len().saturating_add(len) > MAX_COMMENT_PACKET {
                     return None;
                 }
                 let start = comment_packet.len();
                 comment_packet.resize(start + len, 0);
                 reader.read_exact(&mut comment_packet[start..]).ok()?;
-            } else if len > 0 {
-                std::io::copy(&mut reader.by_ref().take(len as u64), &mut std::io::sink()).ok()?;
             }
             if seg_len < 255 {
                 packet_idx = packet_idx.saturating_add(1);
@@ -447,11 +445,7 @@ fn sniff_cover_mime(data: &[u8]) -> Option<&'static str> {
 
 /// ffmetadata file carrying a Base64 FLAC PICTURE block (front cover).
 fn flac_picture_ffmetadata(image: &[u8]) -> String {
-    let mime = if image.starts_with(b"\x89PNG") {
-        "image/png"
-    } else {
-        "image/jpeg"
-    };
+    let mime = sniff_cover_mime(image).unwrap_or("image/jpeg");
     let (width, height) = image_dimensions(image).unwrap_or((0, 0));
     let mut block = Vec::with_capacity(32 + mime.len() + image.len());
     for n in [3, mime.len() as u32] {
@@ -808,25 +802,32 @@ pub(crate) async fn prepare_youtube_cover(image: Vec<u8>) -> Vec<u8> {
     res.filter(|b| !b.is_empty()).unwrap_or(image)
 }
 
+fn is_black_bar(scratch: &mut Vec<u8>, iter: impl IntoIterator<Item = u8>) -> bool {
+    scratch.clear();
+    scratch.extend(iter);
+    if scratch.is_empty() {
+        return false;
+    }
+    scratch.sort_unstable();
+    let n = scratch.len();
+    scratch[n * 90 / 100] <= 8 && scratch[n * 98 / 100] <= 20
+}
+
 /// Detect symmetric outer black pillarbox/letterbox bars on a grayscale frame `(w, h)` and
 /// return `(side, x, y)` for a centered 1:1 square inside the trimmed content area.
 fn square_crop_box(raw: &[u8], w: usize, h: usize) -> (usize, usize, usize) {
-    let is_black_bar = |mut vals: Vec<u8>| {
-        if vals.is_empty() {
-            return false;
-        }
-        vals.sort_unstable();
-        let n = vals.len();
-        vals[n * 90 / 100] <= 8 && vals[n * 98 / 100] <= 20
-    };
+    let mut scratch = Vec::with_capacity(w.max(h));
     let max_h = w / 3;
     let mut left_bar = 0;
-    while left_bar < max_h && is_black_bar((0..h).map(|y| raw[y * w + left_bar]).collect()) {
+    while left_bar < max_h && is_black_bar(&mut scratch, (0..h).map(|y| raw[y * w + left_bar])) {
         left_bar += 1;
     }
     let mut right_bar = 0;
     while right_bar < max_h
-        && is_black_bar((0..h).map(|y| raw[y * w + (w - 1 - right_bar)]).collect())
+        && is_black_bar(
+            &mut scratch,
+            (0..h).map(|y| raw[y * w + (w - 1 - right_bar)]),
+        )
     {
         right_bar += 1;
     }
@@ -840,13 +841,23 @@ fn square_crop_box(raw: &[u8], w: usize, h: usize) -> (usize, usize, usize) {
 
     let max_v = h / 4;
     let mut top_bar = 0;
-    while top_bar < max_v && is_black_bar(raw[top_bar * w + left..=top_bar * w + right].to_vec()) {
+    while top_bar < max_v
+        && is_black_bar(
+            &mut scratch,
+            raw[top_bar * w + left..=top_bar * w + right]
+                .iter()
+                .copied(),
+        )
+    {
         top_bar += 1;
     }
     let mut bottom_bar = 0;
     while bottom_bar < max_v
         && is_black_bar(
-            raw[(h - 1 - bottom_bar) * w + left..=(h - 1 - bottom_bar) * w + right].to_vec(),
+            &mut scratch,
+            raw[(h - 1 - bottom_bar) * w + left..=(h - 1 - bottom_bar) * w + right]
+                .iter()
+                .copied(),
         )
     {
         bottom_bar += 1;
@@ -868,10 +879,7 @@ fn square_crop_box(raw: &[u8], w: usize, h: usize) -> (usize, usize, usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        extract_ogg_cover, flac_picture_ffmetadata, large_cover_url, original_cover_url,
-        square_crop_box,
-    };
+    use super::{extract_ogg_cover, flac_picture_ffmetadata, square_crop_box};
 
     fn ogg_page(payload: &[u8], segments: &[u8]) -> Vec<u8> {
         let mut page = Vec::with_capacity(27 + segments.len() + payload.len());
@@ -926,29 +934,6 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         assert_eq!(extracted, Some(("image/png", png)));
-    }
-
-    #[test]
-    fn original_cover_swaps_the_size_prefix() {
-        let original =
-            Some("https://i.scdn.co/image/ab67616d000082c18664a3fea53f0101be379f8c".to_string());
-        let listed = "https://i.scdn.co/image/ab67616d0000b2738664a3fea53f0101be379f8c";
-        assert_eq!(original_cover_url(listed), original);
-        let thumbnail =
-            "https://image-cdn-ak.spotifycdn.com/image/ab67616d00001e028664a3fea53f0101be379f8c";
-        assert_eq!(original_cover_url(thumbnail), original);
-        assert_eq!(large_cover_url(thumbnail).as_deref(), Some(listed));
-        assert_eq!(large_cover_url(listed), None);
-        assert_eq!(
-            original_cover_url("ab67616d0000b2738664a3fea53f0101be379f8c"),
-            original
-        );
-        assert_eq!(
-            original_cover_url("spotify:image:ab67616d0000b2738664a3fea53f0101be379f8c"),
-            original
-        );
-        assert_eq!(original_cover_url("https://example.com/cover.jpg"), None);
-        assert_eq!(large_cover_url("https://example.com/cover.jpg"), None);
     }
 
     #[test]

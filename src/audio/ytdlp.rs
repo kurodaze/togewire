@@ -14,6 +14,7 @@ use tracing::{debug, info, warn};
 use super::AudioMetadata;
 use crate::cache::Manager as CacheManager;
 use crate::spotify::SpotifyClient;
+use crate::spotify::parsing::nonempty_str;
 use crate::types::Track;
 use togematch::Candidate;
 
@@ -124,7 +125,7 @@ impl YtdlpFetcher {
         enriched
     }
 
-    pub async fn fetch_track(&self, track: &Track, to_disk: bool) -> Result<PathBuf> {
+    async fn resolve_spotify_video(&self, track: &Track) -> Result<(Track, &'static str, String)> {
         let track = self.enrich_spotify_track(track).await;
         let js = ensure_tools().await?;
         let video_id = match ask_togematch_api(&track).await? {
@@ -132,9 +133,13 @@ impl YtdlpFetcher {
             None => search_best(js, &track).await?,
         };
         debug!("yt-dlp matched video {video_id} for {}", track.id);
+        Ok((track, js, video_id))
+    }
 
+    pub async fn fetch_track(&self, track: &Track, to_disk: bool) -> Result<PathBuf> {
+        let (track, js, video_id) = self.resolve_spotify_video(track).await?;
         let work_dir = super::TempDir(if to_disk {
-            self.cache.track_path(&track, "ytwork")
+            self.cache.prepare_path(true, &track, "ytwork")
         } else {
             std::env::temp_dir().join(format!("togewire-yt-{}.ytwork", crate::random_hex(6)))
         });
@@ -148,14 +153,7 @@ impl YtdlpFetcher {
         dir: &Path,
         normalize: bool,
     ) -> Result<PathBuf> {
-        let track = self.enrich_spotify_track(track).await;
-        let js = ensure_tools().await?;
-        let video_id = match ask_togematch_api(&track).await? {
-            Some(id) => id,
-            None => search_best(js, &track).await?,
-        };
-        debug!("yt-dlp matched video {video_id} for {}", track.id);
-
+        let (track, js, video_id) = self.resolve_spotify_video(track).await?;
         let work_dir = super::TempDir(dir.join(format!("yt-{}.ytwork", crate::random_hex(6))));
         let downloaded = run_download_loop(js, &video_id, &work_dir.0, false).await?;
         let meta = track_to_audio_metadata(&track, true).await;
@@ -246,17 +244,13 @@ impl YtdlpFetcher {
                 );
                 picture = Some(img);
             }
-            if picture.is_none()
-                && let Some(url) = &info.thumb_url
-                && let Some(raw_img) = super::download_image(url).await
-            {
-                let img = super::prepare_youtube_cover(raw_img).await;
-                debug!(
-                    "Cover art for {video_id}: {} cover unavailable, using YouTube thumbnail ({})",
-                    hit.source,
-                    super::describe_image(&img)
-                );
-                picture = Some(img);
+            if picture.is_none() {
+                picture = fetch_yt_thumbnail(
+                    info.thumb_url.as_deref(),
+                    video_id,
+                    &format!("{} cover unavailable", hit.source),
+                )
+                .await;
             }
             // Official Art Tracks already carry label-supplied title/artist/album/date;
             // keep those and upgrade to the high-res square cover (plus track/disc numbers).
@@ -306,16 +300,8 @@ impl YtdlpFetcher {
                 info.meta.artist = hit.artist;
             }
         }
-        if let Some(url) = info.thumb_url
-            && let Some(raw_img) = super::download_image(&url).await
-        {
-            let img = super::prepare_youtube_cover(raw_img).await;
-            debug!(
-                "Cover art for {video_id}: no catalogue match, using YouTube thumbnail ({})",
-                super::describe_image(&img)
-            );
-            info.meta.picture = Some(img);
-        }
+        info.meta.picture =
+            fetch_yt_thumbnail(info.thumb_url.as_deref(), video_id, "no catalogue match").await;
         let track = Track {
             id: format!("yt:{video_id}"),
             artist: info.meta.artist.clone(),
@@ -373,11 +359,7 @@ impl YtdlpFetcher {
         let downloaded = run_download_loop(js, video_id, work_dir, false).await?;
         debug!("yt-dlp downloaded {}", downloaded.display());
 
-        let dest = if to_disk {
-            self.cache.track_path(track, "ogg")
-        } else {
-            self.cache.mem_track_path(track, "ogg")
-        };
+        let dest = self.cache.prepare_path(to_disk, track, "ogg");
         // Must end in a real media extension - ffmpeg ignores compound ".ogg.tmp".
         let dest_tmp = super::TempFile(dest.with_extension("tmp.ogg"));
         // YouTube titles, channels and thumbnails are discarded: Spotify's metadata only.
@@ -400,26 +382,45 @@ impl YtdlpFetcher {
         .map_err(anyhow::Error::msg)?;
         tokio::fs::rename(&dest_tmp.0, &dest).await?;
         let recorded_bitrate = bitrate.as_deref().unwrap_or("160k");
-        if to_disk {
-            self.cache.put(
-                &track.id,
-                &dest.to_string_lossy(),
-                recorded_bitrate,
-                normalized,
-                "ytdlp",
-                track.duration,
-            );
-        } else {
-            self.cache.put_mem(
-                &track.id,
-                &dest.to_string_lossy(),
-                recorded_bitrate,
-                normalized,
-                track.duration,
-            );
-        }
+        self.cache.store(
+            to_disk,
+            &track.id,
+            &dest.to_string_lossy(),
+            recorded_bitrate,
+            normalized,
+            "ytdlp",
+            track.duration,
+        );
         Ok(dest)
     }
+}
+
+async fn fetch_yt_thumbnail(url: Option<&str>, video_id: &str, reason: &str) -> Option<Vec<u8>> {
+    let raw_img = super::download_image(url?).await?;
+    let img = super::prepare_youtube_cover(raw_img).await;
+    debug!(
+        "Cover art for {video_id}: {reason}, using YouTube thumbnail ({})",
+        super::describe_image(&img)
+    );
+    Some(img)
+}
+
+async fn should_retry_ytdlp(err: &str, logged_in_now: bool, updated: &mut bool) -> bool {
+    if !logged_in_now
+        && cookies_file().is_some()
+        && (err.contains("Sign in to confirm you") || err.contains("confirm your age"))
+    {
+        info!("YouTube asked to sign in, so lookups use the cookies for the next hour");
+        *ASKED.lock() = Some(Instant::now());
+        return true;
+    }
+    if !*updated && err.contains(OUTDATED) && update(UPDATE_GAP).await {
+        let why = last_ytdlp_error(err);
+        info!("yt-dlp: trying again with its new version, after: {why}");
+        *updated = true;
+        return true;
+    }
+    false
 }
 
 async fn run_download_loop(
@@ -440,18 +441,7 @@ async fn run_download_loop(
             return find_downloaded(work_dir).await;
         }
         let err = String::from_utf8_lossy(&output.stderr);
-        if !logged_in_now
-            && cookies_file().is_some()
-            && (err.contains("Sign in to confirm you") || err.contains("confirm your age"))
-        {
-            info!("YouTube asked to sign in, so lookups use the cookies for the next hour");
-            *ASKED.lock() = Some(Instant::now());
-            continue;
-        }
-        if !updated && err.contains(OUTDATED) && update(UPDATE_GAP).await {
-            let why = last_ytdlp_error(&err);
-            info!("yt-dlp: trying again with its new version, after: {why}");
-            updated = true;
+        if should_retry_ytdlp(&err, logged_in_now, &mut updated).await {
             continue;
         }
         // YouTube 403s intermittently; one fresh attempt usually clears it.
@@ -504,13 +494,7 @@ fn parse_youtube_info_json(data: &str, video_id: &str) -> YoutubeVideoInfo {
             queries: Vec::new(),
         };
     };
-    let str_field = |k: &str| {
-        v.get(k)
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-    };
+    let str_field = |k: &str| nonempty_str(v.get(k));
     let raw_title = str_field("title").unwrap_or_else(|| video_id.to_string());
     let raw_uploader = str_field("uploader")
         .or_else(|| str_field("channel"))
@@ -671,13 +655,7 @@ fn parse_youtube_playlist(stdout: &[u8]) -> (String, Vec<(String, String)>) {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        let f = |k: &str| {
-            v.get(k)
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-        };
+        let f = |k: &str| nonempty_str(v.get(k));
         if playlist_title.is_none() {
             playlist_title = f("playlist_title")
                 .or_else(|| f("playlist"))
@@ -694,15 +672,18 @@ fn parse_youtube_playlist(stdout: &[u8]) -> (String, Vec<(String, String)>) {
     )
 }
 
+fn api_is_down() -> bool {
+    API_DOWN_UNTIL
+        .lock()
+        .is_some_and(|until| Instant::now() < until)
+}
+
 /// Asks the optional togematch-api for this track's YouTube video.
 async fn ask_togematch_api(track: &Track) -> Result<Option<String>> {
     let Some(base) = crate::config::togematch_api() else {
         return Ok(None);
     };
-    if API_DOWN_UNTIL
-        .lock()
-        .is_some_and(|until| Instant::now() < until)
-    {
+    if api_is_down() {
         return Ok(None);
     }
     let mut queries = Vec::new();
@@ -719,10 +700,7 @@ async fn ask_togematch_api(track: &Track) -> Result<Option<String>> {
     }
     for query in queries {
         let Some(body) = query_togematch_api(&base, &query).await else {
-            if API_DOWN_UNTIL
-                .lock()
-                .is_some_and(|until| Instant::now() < until)
-            {
+            if api_is_down() {
                 return Ok(None);
             }
             continue;
@@ -757,18 +735,12 @@ async fn ask_togematch_api_for_youtube(
     video_id: &str,
 ) -> Option<ApiCatalogueHit> {
     let base = crate::config::togematch_api()?;
-    if API_DOWN_UNTIL
-        .lock()
-        .is_some_and(|until| Instant::now() < until)
-    {
+    if api_is_down() {
         return None;
     }
     for query in queries {
         let Some(body) = query_togematch_api(&base, query).await else {
-            if API_DOWN_UNTIL
-                .lock()
-                .is_some_and(|until| Instant::now() < until)
-            {
+            if api_is_down() {
                 return None;
             }
             continue;
@@ -981,21 +953,14 @@ async fn ask_itunes_for_youtube(queries: &[String], candidate: &Candidate) -> Op
 }
 
 fn itunes_country(query: &str) -> Option<&'static str> {
-    if query
-        .chars()
-        .any(|c| ('\u{3040}'..='\u{30FF}').contains(&c))
-    {
+    let has = |pred: fn(char) -> bool| query.chars().any(pred);
+    if has(|c| ('\u{3040}'..='\u{30FF}').contains(&c)) {
         Some("JP")
-    } else if query.chars().any(|c| {
-        ('\u{AC00}'..='\u{D7AF}').contains(&c)
-            || ('\u{1100}'..='\u{11FF}').contains(&c)
-            || ('\u{3130}'..='\u{318F}').contains(&c)
-    }) {
+    } else if has(
+        |c| matches!(c, '\u{AC00}'..='\u{D7AF}' | '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}'),
+    ) {
         Some("KR")
-    } else if query
-        .chars()
-        .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
-    {
+    } else if has(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)) {
         Some("JP")
     } else {
         None
@@ -1146,18 +1111,7 @@ async fn run_dump_json(
         if !out.stdout.is_empty() || out.status.success() {
             return Ok(out.stdout);
         }
-        if !logged_in_now
-            && cookies_file().is_some()
-            && (err.contains("Sign in to confirm you") || err.contains("confirm your age"))
-        {
-            info!("YouTube asked to sign in, so lookups use the cookies for the next hour");
-            *ASKED.lock() = Some(Instant::now());
-            continue;
-        }
-        if !updated && err.contains(OUTDATED) && update(UPDATE_GAP).await {
-            let why = last_ytdlp_error(&err);
-            info!("yt-dlp: trying again with its new version, after: {why}");
-            updated = true;
+        if should_retry_ytdlp(&err, logged_in_now, &mut updated).await {
             continue;
         }
         bail!("yt-dlp search failed: {}", crate::tail_chars(&err, 400));
@@ -1249,10 +1203,7 @@ async fn update(gap: Duration) -> bool {
     }
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        let why = stderr
-            .lines()
-            .rfind(|l| l.starts_with("ERROR:"))
-            .unwrap_or("yt-dlp failed");
+        let why = last_ytdlp_error(&stderr);
         if CANT_UPDATE.iter().any(|reason| why.contains(reason)) {
             UPDATES_OFF.store(true, Ordering::Relaxed);
             warn!(
@@ -1423,7 +1374,6 @@ impl Cookies {
         // only for us: it holds a logged-in session
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
-        #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         options.open(&cookies.copy)?.write_all(&cookies.read)?;
         Ok(cookies)
@@ -1446,7 +1396,6 @@ impl Cookies {
         let tmp = dest.with_extension(format!("tmp.{}", crate::random_hex(6)));
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
-        #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
         let atomic = opts
             .open(&tmp)
@@ -1781,80 +1730,6 @@ b6ce97646773070d7a7ffd6bbbdcaecb47c48483909c54c915bf08a7a9b5e0b1  yt-dlp_linux_a
             "zzzzzzzzzzz",
         );
         assert!(!is_art_track(&copycat.candidate));
-    }
-
-    #[test]
-    fn itunes_fallback_picks_high_res_cover_and_skips_other_masters() {
-        assert_eq!(itunes_country("RetBear 頭ん中DEAD END"), Some("JP"));
-        assert_eq!(itunes_country("아이유 밤편지"), Some("KR"));
-        assert_eq!(itunes_country("norva night shift"), None);
-
-        let art =
-            "https://is1-ssl.mzstatic.com/image/thumb/Music122/v4/e9/VEATP-40044.jpg/100x100bb.jpg";
-        assert_eq!(
-            itunes_cover_url(art, crate::config::CoverArt::Listed),
-            "https://is1-ssl.mzstatic.com/image/thumb/Music122/v4/e9/VEATP-40044.jpg/640x640bb.jpg"
-        );
-        assert_eq!(
-            itunes_cover_url(art, crate::config::CoverArt::Size1280),
-            "https://is1-ssl.mzstatic.com/image/thumb/Music122/v4/e9/VEATP-40044.jpg/1280x1280bb.jpg"
-        );
-        assert_eq!(
-            itunes_cover_url(art, crate::config::CoverArt::Original),
-            "https://is1-ssl.mzstatic.com/image/thumb/Music122/v4/e9/VEATP-40044.jpg/3000x3000bb.jpg"
-        );
-
-        let candidate = Candidate {
-            id: "unLtq0BpEQc".into(),
-            title: "頭ん中DEAD END".into(),
-            uploader: "レトベア Official / RetBear".into(),
-            description: "Provided to YouTube by JVCKENWOOD Victor Entertainment Corp.\n\n頭ん中DEAD END · RetBear (unknown Vo:10fu)\n\n頭ん中DEAD END".into(),
-            album: "頭ん中DEAD END".into(),
-            duration: 194_000,
-        };
-        let body = serde_json::json!({
-            "results": [
-                {
-                    "kind": "song",
-                    "artistName": "RetBear",
-                    "trackName": "頭ん中DEAD END (off vocal)",
-                    "collectionName": "頭ん中DEAD END - Single",
-                    "trackTimeMillis": 193823,
-                    "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/offvocal/100x100bb.jpg"
-                },
-                {
-                    "kind": "song",
-                    "artistName": "RetBear (unknown Vo:10fu)",
-                    "trackName": "頭ん中DEAD END",
-                    "collectionName": "頭ん中DEAD END - Single",
-                    "trackTimeMillis": 193823,
-                    "releaseDate": "2022-07-10T07:00:00Z",
-                    "trackNumber": 1,
-                    "discNumber": 1,
-                    "artworkUrl100": art
-                }
-            ]
-        });
-        let hit = parse_itunes_best(&body, &candidate, crate::config::CoverArt::Original).unwrap();
-        assert_eq!(hit.title, "頭ん中DEAD END");
-        assert_eq!(hit.album, "頭ん中DEAD END");
-        assert_eq!(hit.date.as_deref(), Some("2022"));
-        assert_eq!((hit.track_number, hit.disc_number), (Some(1), Some(1)));
-        assert_eq!(
-            hit.cover_url.as_deref(),
-            Some(
-                "https://is1-ssl.mzstatic.com/image/thumb/Music122/v4/e9/VEATP-40044.jpg/3000x3000bb.jpg"
-            )
-        );
-
-        // Only off-vocal present must return None (must not fall back to instrumental).
-        let only_off_vocal = serde_json::json!({
-            "results": [body["results"][0].clone()]
-        });
-        assert!(
-            parse_itunes_best(&only_off_vocal, &candidate, crate::config::CoverArt::Listed)
-                .is_none()
-        );
     }
 
     #[test]

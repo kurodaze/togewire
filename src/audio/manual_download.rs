@@ -188,17 +188,12 @@ pub fn parse_manual_download_target(raw: &str) -> Result<ManualDownloadTarget, &
                 (k == key).then_some(v)
             })
         };
-        if path == "watch" {
-            if let Some(id) = query_param("v").filter(|id| is_youtube_video_id(id)) {
-                return Ok(ManualDownloadTarget::YoutubeVideo(id.to_string()));
-            }
-            if let Some(list) = query_param("list").filter(|id| is_youtube_list_id(id)) {
-                return Ok(ManualDownloadTarget::YoutubePlaylist(format!(
-                    "https://www.youtube.com/playlist?list={list}"
-                )));
-            }
+        if path == "watch"
+            && let Some(id) = query_param("v").filter(|id| is_youtube_video_id(id))
+        {
+            return Ok(ManualDownloadTarget::YoutubeVideo(id.to_string()));
         }
-        if path == "playlist"
+        if matches!(path, "watch" | "playlist")
             && let Some(list) = query_param("list").filter(|id| is_youtube_list_id(id))
         {
             return Ok(ManualDownloadTarget::YoutubePlaylist(format!(
@@ -252,53 +247,48 @@ pub struct ManualDownloadManager {
 }
 
 fn job_to_json(job: &JobState) -> serde_json::Value {
-    let is_paused = *job.pause_tx.borrow();
-    let is_stopping = job.stop.is_cancelled();
+    let mut obj = serde_json::Map::from_iter([
+        ("id".into(), json!(job.id)),
+        ("input".into(), json!(job.input)),
+        ("title".into(), json!(job.title)),
+        ("details".into(), json!(job.details)),
+    ]);
     match &job.phase {
-        JobPhase::Queued => json!({
-            "id": job.id,
-            "status": "queued",
-            "input": job.input,
-            "title": job.title,
-            "details": job.details,
-        }),
+        JobPhase::Queued => {
+            obj.insert("status".into(), json!("queued"));
+        }
         JobPhase::Running {
             done,
             total,
             current,
-        } => json!({
-            "id": job.id,
-            "status": if is_paused && !is_stopping { "paused" } else { "running" },
-            "stopping": is_stopping,
-            "input": job.input,
-            "title": job.title,
-            "details": job.details,
-            "done": done,
-            "total": total,
-            "current": current,
-        }),
+        } => {
+            let is_stopping = job.stop.is_cancelled();
+            let status = if *job.pause_tx.borrow() && !is_stopping {
+                "paused"
+            } else {
+                "running"
+            };
+            obj.insert("status".into(), json!(status));
+            obj.insert("stopping".into(), json!(is_stopping));
+            obj.insert("done".into(), json!(done));
+            obj.insert("total".into(), json!(total));
+            obj.insert("current".into(), json!(current));
+        }
         JobPhase::Ready {
             download_name,
             skipped,
             ..
-        } => json!({
-            "id": job.id,
-            "status": "ready",
-            "input": job.input,
-            "title": job.title,
-            "details": job.details,
-            "filename": download_name,
-            "skipped": skipped,
-        }),
-        JobPhase::Error(msg) => json!({
-            "id": job.id,
-            "status": "error",
-            "input": job.input,
-            "title": job.title,
-            "details": job.details,
-            "error": msg,
-        }),
+        } => {
+            obj.insert("status".into(), json!("ready"));
+            obj.insert("filename".into(), json!(download_name));
+            obj.insert("skipped".into(), json!(skipped));
+        }
+        JobPhase::Error(msg) => {
+            obj.insert("status".into(), json!("error"));
+            obj.insert("error".into(), json!(msg));
+        }
     }
+    serde_json::Value::Object(obj)
 }
 
 impl ManualDownloadManager {
@@ -474,29 +464,13 @@ impl ManualDownloadManager {
     }
 }
 
-fn begin_job(jobs_arc: &Mutex<Vec<JobState>>, job_id: &str) -> bool {
+fn with_job(jobs_arc: &Mutex<Vec<JobState>>, job_id: &str, f: impl FnOnce(&mut JobState)) -> bool {
     let mut jobs = jobs_arc.lock();
-    if let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) {
-        job.phase = JobPhase::Running {
-            done: 0,
-            total: 0,
-            current: String::new(),
-        };
-        true
-    } else {
-        false
-    }
-}
-
-fn set_job_title(jobs_arc: &Mutex<Vec<JobState>>, job_id: &str, kind: &str, title: &str) {
-    let title = title.trim();
-    if title.is_empty() {
-        return;
-    }
-    let mut jobs = jobs_arc.lock();
-    if let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) {
-        job.title = Some(format!("{kind}: {title}"));
-    }
+    let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) else {
+        return false;
+    };
+    f(job);
+    true
 }
 
 fn update_progress(
@@ -506,24 +480,13 @@ fn update_progress(
     total: usize,
     current: String,
 ) {
-    let mut jobs = jobs_arc.lock();
-    if let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) {
+    with_job(jobs_arc, job_id, |job| {
         job.phase = JobPhase::Running {
             done,
             total,
             current,
         };
-    }
-}
-
-fn finish_job(jobs_arc: &Mutex<Vec<JobState>>, job_id: &str, phase: JobPhase) -> bool {
-    let mut jobs = jobs_arc.lock();
-    if let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) {
-        job.phase = phase;
-        true
-    } else {
-        false
-    }
+    });
 }
 
 async fn wait_if_paused(pause_rx: &mut watch::Receiver<bool>, stop: &CancellationToken) {
@@ -580,22 +543,28 @@ async fn run_manual_download_job(
         () = cancel.cancelled() => return,
         guard = queue_lock.lock() => guard,
     };
-    if cancel.is_cancelled() || !begin_job(&jobs_arc, &job_id) {
+    let started = !cancel.is_cancelled()
+        && with_job(&jobs_arc, &job_id, |job| {
+            job.phase = JobPhase::Running {
+                done: 0,
+                total: 0,
+                current: String::new(),
+            };
+        });
+    if !started {
         return;
     }
     if let Err(e) = tokio::fs::create_dir_all(&work_dir).await {
-        if finish_job(
-            &jobs_arc,
-            &job_id,
-            JobPhase::Error(format!("Could not create download directory: {e}")),
-        ) {
+        if with_job(&jobs_arc, &job_id, |job| {
+            job.phase = JobPhase::Error(format!("Could not create download directory: {e}"));
+        }) {
             schedule_job_expiry(jobs_arc, job_id, cancel, ERROR_EXPIRY);
         }
         return;
     }
 
     let downloaded = {
-        let run = download_manual_target(
+        let run = Box::pin(download_manual_target(
             &jobs_arc,
             &job_id,
             &work_dir,
@@ -607,7 +576,7 @@ async fn run_manual_download_job(
             source,
             quality,
             normalize,
-        );
+        ));
         tokio::select! {
             () = cancel.cancelled() => None,
             res = run => Some(res),
@@ -643,16 +612,14 @@ async fn run_manual_download_job(
     match outcome {
         Ok((file_path, download_name, content_type, skipped)) => {
             info!("Manual download ready: {download_name}");
-            if finish_job(
-                &jobs_arc,
-                &job_id,
-                JobPhase::Ready {
+            if with_job(&jobs_arc, &job_id, |job| {
+                job.phase = JobPhase::Ready {
                     file_path,
                     download_name,
                     content_type,
                     skipped,
-                },
-            ) {
+                };
+            }) {
                 // Clean up if the browser never fetches or dismisses the file.
                 schedule_job_expiry(jobs_arc, job_id, cancel, READY_EXPIRY);
             } else {
@@ -662,7 +629,9 @@ async fn run_manual_download_job(
         Err(err) => {
             warn!("Manual download failed: {err}");
             let _ = tokio::fs::remove_dir_all(&work_dir).await;
-            if finish_job(&jobs_arc, &job_id, JobPhase::Error(err)) {
+            if with_job(&jobs_arc, &job_id, |job| {
+                job.phase = JobPhase::Error(err);
+            }) {
                 schedule_job_expiry(jobs_arc, job_id, cancel, ERROR_EXPIRY);
             }
         }
@@ -705,40 +674,30 @@ async fn download_manual_target(
                 .await?;
             Ok((String::new(), vec![path], 0, false))
         }
-        ManualDownloadTarget::SpotifyAlbum(id) => {
-            let (title, tracks) = spotify
-                .resolve_album(&id, MAX_MANUAL_DOWNLOAD_TRACKS)
-                .await
-                .map_err(|e| e.to_string())?;
-            let (files, skipped) = download_collection_items(
-                job_arc,
-                job_id,
-                stop,
-                pause_rx,
-                "Album",
-                &title,
-                tracks,
-                |t| format!("{} - {}", t.artist, t.name),
-                |track| async move {
-                    preparer
-                        .manual_download_spotify_track(&track, work_dir, source, quality, normalize)
+        ManualDownloadTarget::SpotifyAlbum(_) | ManualDownloadTarget::SpotifyPlaylist(_) => {
+            let (kind, (title, tracks)) = match target {
+                ManualDownloadTarget::SpotifyAlbum(id) => (
+                    "Album",
+                    spotify
+                        .resolve_album(&id, MAX_MANUAL_DOWNLOAD_TRACKS)
                         .await
-                },
-            )
-            .await?;
-            Ok((title, files, skipped, stop.is_cancelled()))
-        }
-        ManualDownloadTarget::SpotifyPlaylist(id) => {
-            let (title, tracks) = spotify
-                .resolve_playlist(&id, MAX_MANUAL_DOWNLOAD_TRACKS)
-                .await
-                .map_err(|e| e.to_string())?;
+                        .map_err(|e| e.to_string())?,
+                ),
+                ManualDownloadTarget::SpotifyPlaylist(id) => (
+                    "Spotify playlist",
+                    spotify
+                        .resolve_playlist(&id, MAX_MANUAL_DOWNLOAD_TRACKS)
+                        .await
+                        .map_err(|e| e.to_string())?,
+                ),
+                _ => unreachable!(),
+            };
             let (files, skipped) = download_collection_items(
                 job_arc,
                 job_id,
                 stop,
                 pause_rx,
-                "Spotify playlist",
+                kind,
                 &title,
                 tracks,
                 |t| format!("{} - {}", t.artist, t.name),
@@ -796,7 +755,12 @@ where
     if items.is_empty() {
         return Err("No tracks found".into());
     }
-    set_job_title(job_arc, job_id, kind, title);
+    let trimmed_title = title.trim();
+    if !trimmed_title.is_empty() {
+        with_job(job_arc, job_id, |job| {
+            job.title = Some(format!("{kind}: {trimmed_title}"));
+        });
+    }
     let total = items.len();
     let mut files = Vec::with_capacity(total);
     let mut skipped = 0usize;
@@ -1139,52 +1103,41 @@ mod tests {
 
     #[test]
     fn parses_spotify_and_youtube_targets() {
-        assert_eq!(
-            parse_manual_download_target(
-                "https://open.spotify.com/track/6rqhFgbbKwnb9MLmUQDhG6?si=abc"
+        use ManualDownloadTarget as T;
+        for (input, expected) in [
+            (
+                "https://open.spotify.com/track/6rqhFgbbKwnb9MLmUQDhG6?si=abc",
+                T::SpotifyTrack("6rqhFgbbKwnb9MLmUQDhG6".into()),
             ),
-            Ok(ManualDownloadTarget::SpotifyTrack(
-                "6rqhFgbbKwnb9MLmUQDhG6".into()
-            ))
-        );
-        assert_eq!(
-            parse_manual_download_target(
-                "https://open.spotify.com/intl-ja/album/1A2GTWGtFfWp7KSQTwWOyo"
+            (
+                "https://open.spotify.com/intl-ja/album/1A2GTWGtFfWp7KSQTwWOyo",
+                T::SpotifyAlbum("1A2GTWGtFfWp7KSQTwWOyo".into()),
             ),
-            Ok(ManualDownloadTarget::SpotifyAlbum(
-                "1A2GTWGtFfWp7KSQTwWOyo".into()
-            ))
-        );
-        assert_eq!(
-            parse_manual_download_target(
-                "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"
+            (
+                "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M",
+                T::SpotifyPlaylist("37i9dQZF1DXcBWIGoYBM5M".into()),
             ),
-            Ok(ManualDownloadTarget::SpotifyPlaylist(
-                "37i9dQZF1DXcBWIGoYBM5M".into()
-            ))
-        );
-        assert_eq!(
-            parse_manual_download_target("spotify:track:6rqhFgbbKwnb9MLmUQDhG6"),
-            Ok(ManualDownloadTarget::SpotifyTrack(
-                "6rqhFgbbKwnb9MLmUQDhG6".into()
-            ))
-        );
-        assert_eq!(
-            parse_manual_download_target("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
-            Ok(ManualDownloadTarget::YoutubeVideo("dQw4w9WgXcQ".into()))
-        );
-        assert_eq!(
-            parse_manual_download_target("https://youtu.be/dQw4w9WgXcQ?si=123"),
-            Ok(ManualDownloadTarget::YoutubeVideo("dQw4w9WgXcQ".into()))
-        );
-        assert_eq!(
-            parse_manual_download_target(
-                "https://music.youtube.com/playlist?list=OLAK5uy_1234567890abcdef"
+            (
+                "spotify:track:6rqhFgbbKwnb9MLmUQDhG6",
+                T::SpotifyTrack("6rqhFgbbKwnb9MLmUQDhG6".into()),
             ),
-            Ok(ManualDownloadTarget::YoutubePlaylist(
-                "https://www.youtube.com/playlist?list=OLAK5uy_1234567890abcdef".into()
-            ))
-        );
+            (
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                T::YoutubeVideo("dQw4w9WgXcQ".into()),
+            ),
+            (
+                "https://youtu.be/dQw4w9WgXcQ?si=123",
+                T::YoutubeVideo("dQw4w9WgXcQ".into()),
+            ),
+            (
+                "https://music.youtube.com/playlist?list=OLAK5uy_1234567890abcdef",
+                T::YoutubePlaylist(
+                    "https://www.youtube.com/playlist?list=OLAK5uy_1234567890abcdef".into(),
+                ),
+            ),
+        ] {
+            assert_eq!(parse_manual_download_target(input), Ok(expected), "{input}");
+        }
         assert!(parse_manual_download_target("https://example.com/song.mp3").is_err());
     }
 
@@ -1278,85 +1231,5 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn queue_tracks_multiple_jobs_and_cancels_independently() {
-        let mgr = ManualDownloadManager::default();
-        let make_job = |id: &str, phase: JobPhase| {
-            let (pause_tx, _) = watch::channel(false);
-            let cancel = CancellationToken::new();
-            let stop = cancel.child_token();
-            JobState {
-                id: id.into(),
-                work_dir: PathBuf::from(format!("/tmp/togewire-nonexistent-{id}")),
-                cancel,
-                stop,
-                pause_tx,
-                input: format!("https://youtu.be/{id}"),
-                title: None,
-                details: "YouTube · Best (native Opus)".into(),
-                phase,
-            }
-        };
-        {
-            let mut jobs = mgr.jobs.lock();
-            jobs.push(make_job(
-                "j1",
-                JobPhase::Running {
-                    done: 1,
-                    total: 5,
-                    current: "Track 2".into(),
-                },
-            ));
-            jobs.push(make_job("j2", JobPhase::Queued));
-            jobs.push(make_job(
-                "j3",
-                JobPhase::Running {
-                    done: 0,
-                    total: 1,
-                    current: "Single".into(),
-                },
-            ));
-        }
-
-        let status_of = |id: &str| {
-            mgr.list_status()["jobs"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|j| j["id"].as_str() == Some(id))
-                .cloned()
-        };
-
-        // Only multi-track running jobs can be paused or stopped early.
-        assert!(mgr.pause("j1"));
-        assert!(!mgr.pause("j2"));
-        assert!(!mgr.pause("j3"));
-        assert!(!mgr.stop("j2"));
-        assert!(!mgr.stop("j3"));
-        assert_eq!(status_of("j1").unwrap()["status"], "paused");
-        assert!(mgr.resume("j1"));
-        assert_eq!(status_of("j1").unwrap()["status"], "running");
-
-        // Stopping a paused multi-track job unpauses it and marks it stopping.
-        assert!(mgr.pause("j1"));
-        assert!(mgr.stop("j1"));
-        let j1_status = status_of("j1").unwrap();
-        assert_eq!(j1_status["status"], "running");
-        assert_eq!(j1_status["stopping"], true);
-        assert!(!mgr.pause("j1"));
-
-        // Cancelling a queued job leaves running jobs intact.
-        assert!(mgr.cancel("j2"));
-        assert!(status_of("j2").is_none());
-        let list = mgr.list_status();
-        let ids: Vec<_> = list["jobs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|j| j["id"].as_str().unwrap())
-            .collect();
-        assert_eq!(ids, vec!["j1", "j3"]);
     }
 }

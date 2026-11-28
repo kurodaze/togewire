@@ -78,13 +78,13 @@ impl TrackPreparer {
 
     pub fn recently_failed(&self, track: &Track) -> bool {
         let mut failed = self.failed.lock();
+        let now = Instant::now();
         if failed.len() > 64 {
-            let now = Instant::now();
             failed.retain(|_, until| now < *until);
         }
-        failed
-            .get(&track.id)
-            .is_some_and(|until| Instant::now() < *until)
+        std::iter::once(track.id.as_str())
+            .chain(track.alt_ids.iter().map(String::as_str))
+            .any(|id| failed.get(id).is_some_and(|until| now < *until))
     }
 
     pub async fn prepare_track(&self, track: &Track) -> Result<PathBuf, PrepareError> {

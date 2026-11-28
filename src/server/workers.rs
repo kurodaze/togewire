@@ -87,6 +87,7 @@ pub async fn spotify_monitor_worker(state: AppState) {
         };
         *state.current.write() = Some(s.clone());
 
+        let cached = state.preparer.get_cached_path(&track);
         if last_track_id.as_deref() != Some(track.id.as_str()) {
             let verb = if s.is_playing {
                 "now playing"
@@ -94,7 +95,7 @@ pub async fn spotify_monitor_worker(state: AppState) {
                 "paused on"
             };
             info!("Spotify {verb}: {} - {}", track.artist, track.name);
-            switch_track(&state, &s, &track);
+            switch_track(&state, &s, cached.as_deref());
             last_track_id = Some(track.id.clone());
             fast_polls = 2;
             near_end_polls = 0;
@@ -106,7 +107,6 @@ pub async fn spotify_monitor_worker(state: AppState) {
                 0
             };
             let drift = (s.progress - last_progress - elapsed).abs();
-            let cached = state.preparer.get_cached_path(&track);
             let mut changed = false;
 
             if drift > SEEK_DRIFT_MS {
@@ -151,8 +151,10 @@ pub async fn spotify_monitor_worker(state: AppState) {
         last_poll = now;
         last_playing = s.is_playing;
 
-        prefetch_next(&state, &track, s.next_track.as_ref());
-        prepare_current(&state, &track);
+        prefetch_next(&state, &track, cached.is_some(), s.next_track.as_ref());
+        if cached.is_none() {
+            prepare_current(&state, &track);
+        }
 
         let interval = compute_poll_interval(
             s.is_playing,
@@ -184,8 +186,8 @@ fn maybe_play(state: &AppState, path: &str, s: &SpotifyState) -> bool {
 }
 
 /// Point the stream at a new current track: its cached file, or quiet until prepared.
-pub(crate) fn switch_track(state: &AppState, s: &SpotifyState, track: &Track) {
-    let played = (state.preparer.get_cached_path(track)).is_some_and(|p| maybe_play(state, &p, s));
+fn switch_track(state: &AppState, s: &SpotifyState, cached: Option<&str>) {
+    let played = cached.is_some_and(|p| maybe_play(state, p, s));
     if !played {
         state.stream_manager.stop();
     }
@@ -202,23 +204,23 @@ pub(crate) fn start_stream_if_playing(state: &AppState) {
     }
 }
 
-/// Start caching the current track unless it is cached, in flight or cooling down. Runs
+/// Start caching the current track unless it is in flight or cooling down. Runs
 /// every poll, so a transient failure is retried once its cooldown lapses.
 fn prepare_current(state: &AppState, track: &Track) {
     let p = &state.preparer;
-    if p.get_cached_path(track).is_none() && !p.is_preparing(track) && !p.recently_failed(track) {
+    if !p.is_preparing(track) && !p.recently_failed(track) {
         spawn_prepare(state, track, "Preparing track");
     }
 }
 
-fn prefetch_next(state: &AppState, current: &Track, next: Option<&Track>) {
+fn prefetch_next(state: &AppState, current: &Track, current_cached: bool, next: Option<&Track>) {
     let Some(next) = next else {
         return;
     };
     let p = &state.preparer;
     // The current track goes first. `is_preparing` alone races the spawn that starts it,
     // and "not cached" alone stalls the queue forever behind a track that cannot be found.
-    if p.get_cached_path(current).is_none() && !p.recently_failed(current) {
+    if !current_cached && !p.recently_failed(current) {
         return;
     }
     if let Some(path) = p.get_cached_path(next) {
@@ -283,6 +285,9 @@ pub(crate) fn track_update_message(state: &AppState, s: &SpotifyState) -> Utf8By
 }
 
 pub fn broadcast_track_update(state: &AppState, s: &SpotifyState) {
+    if state.ws_clients.read().is_empty() {
+        return;
+    }
     let msg = track_update_message(state, s);
     for tx in state.ws_clients.read().values() {
         let _ = tx.try_send(msg.clone());

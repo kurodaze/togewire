@@ -1,7 +1,7 @@
 use serde_json::{Map, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::types::Track;
+use crate::types::{Track, push_alt_id};
 
 // Connect-state is undocumented and drifts between camelCase and snake_case, so every
 // lookup below tries each known spelling.
@@ -22,7 +22,7 @@ pub(crate) struct AlbumMetadata {
 }
 
 pub(crate) fn track_id_from_uri(uri: &str) -> String {
-    normalize_track_uri(uri)
+    normalize_track_uri(uri, true)
         .and_then(|n| n.strip_prefix("spotify:track:").map(ToOwned::to_owned))
         .unwrap_or_default()
 }
@@ -36,7 +36,7 @@ fn find_i64(value: &Value, keys: &[&str]) -> Option<i64> {
 pub(crate) fn parse_connect_state_snapshot(payload: &Value) -> Option<ConnectStateSnapshot> {
     let ps = find_value_by_key(payload, "player_state")?;
 
-    let current = find_value_by_key(ps, "track").or_else(|| find_value_by_key(ps, "current_track"));
+    let current = ps.get("track").or_else(|| ps.get("current_track"));
     let is_playing = find_value_by_key(ps, "is_paused")
         .and_then(value_as_bool)
         .map(|paused| !paused)
@@ -82,7 +82,7 @@ pub(crate) fn is_probable_spotify_id(raw: &str) -> bool {
     trimmed.len() >= 16 && trimmed.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
-fn normalize_track_uri(raw: &str) -> Option<String> {
+fn normalize_track_uri(raw: &str, allow_bare: bool) -> Option<String> {
     let trimmed = raw.trim();
     let id = trimmed
         .strip_prefix("spotify:track:")
@@ -95,7 +95,7 @@ fn normalize_track_uri(raw: &str) -> Option<String> {
                 .next()
                 .filter(|id| is_probable_spotify_id(id))
         })
-        .or_else(|| is_probable_spotify_id(trimmed).then_some(trimmed))?;
+        .or_else(|| (allow_bare && is_probable_spotify_id(trimmed)).then_some(trimmed))?;
     Some(format!("spotify:track:{id}"))
 }
 
@@ -105,6 +105,10 @@ fn value_as_i64(value: &Value) -> Option<i64> {
         Value::String(s) => s.trim().parse::<i64>().ok(),
         _ => None,
     }
+}
+
+fn positive_i64(value: Option<&Value>) -> Option<i64> {
+    value.and_then(value_as_i64).filter(|&n| n > 0)
 }
 
 fn value_as_bool(value: &Value) -> Option<bool> {
@@ -121,7 +125,7 @@ fn value_as_bool(value: &Value) -> Option<bool> {
 }
 
 /// Trimmed, non-empty string value.
-fn nonempty_str(value: Option<&Value>) -> Option<String> {
+pub(crate) fn nonempty_str(value: Option<&Value>) -> Option<String> {
     value
         .and_then(Value::as_str)
         .map(str::trim)
@@ -142,31 +146,31 @@ fn find_value_by_key<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
 
 fn extract_track_uri(value: &Value) -> Option<String> {
     match value {
-        Value::String(raw) => normalize_track_uri(raw),
-        Value::Object(map) => map
-            .get("uri")
-            .and_then(Value::as_str)
-            .and_then(normalize_track_uri)
-            .or_else(|| {
-                [
-                    "track",
-                    "current_track",
-                    "context_track",
-                    "item",
-                    "metadata",
-                ]
-                .iter()
-                .find_map(|k| map.get(*k).and_then(extract_track_uri))
-            })
-            .or_else(|| map.values().find_map(extract_track_uri)),
+        Value::String(raw) => normalize_track_uri(raw, false),
+        Value::Object(map) => {
+            // An explicit `uri` field is authoritative: non-track URIs (ads, episodes) must not
+            // fall through to `uid` or other fields in the object.
+            if let Some(uri) = map.get("uri").and_then(Value::as_str) {
+                return normalize_track_uri(uri, true);
+            }
+            [
+                "track",
+                "current_track",
+                "context_track",
+                "item",
+                "metadata",
+            ]
+            .iter()
+            .find_map(|k| map.get(*k).and_then(extract_track_uri))
+            .or_else(|| map.values().find_map(extract_track_uri))
+        }
         Value::Array(items) => items.iter().find_map(extract_track_uri),
         _ => None,
     }
 }
 
 fn parse_metadata_date(date: Option<&Value>) -> Option<String> {
-    let positive = |v: Option<&Value>| v.and_then(value_as_i64).filter(|&n| n > 0);
-    let date_part = |k: &str| positive(date.and_then(|d| d.get(k)));
+    let date_part = |k: &str| positive_i64(date.and_then(|d| d.get(k)));
     date_part("year").map(|year| match (date_part("month"), date_part("day")) {
         (Some(month), Some(day)) => format!("{year:04}-{month:02}-{day:02}"),
         (Some(month), None) => format!("{year:04}-{month:02}"),
@@ -188,16 +192,9 @@ fn parse_metadata_cover(container: &Value) -> Option<String> {
         .map(|file_id| format!("https://i.scdn.co/image/{file_id}"))
 }
 
-fn push_alt_id(alt_ids: &mut Vec<String>, primary_id: &str, candidate: String) {
-    if !candidate.is_empty() && candidate != primary_id && !alt_ids.contains(&candidate) {
-        alt_ids.push(candidate);
-    }
-}
-
 /// A spclient `metadata/4/track` reply, the same record librespot reads.
 pub(crate) fn parse_metadata_track(payload: &Value, id: &str) -> Option<Track> {
     let album = payload.get("album");
-    let positive = |v: Option<&Value>| v.and_then(value_as_i64).filter(|&n| n > 0);
     let release_date = parse_metadata_date(album.and_then(|a| a.get("date")));
     let cover_url = album.and_then(parse_metadata_cover);
     let mut alt_ids = Vec::new();
@@ -223,15 +220,15 @@ pub(crate) fn parse_metadata_track(payload: &Value, id: &str) -> Option<Track> {
             .and_then(|a| nonempty_str(a.get("name")))
             .unwrap_or_default(),
         album_artist: album.and_then(metadata_artists),
-        duration: positive(payload.get("duration")).unwrap_or(0),
+        duration: positive_i64(payload.get("duration")).unwrap_or(0),
         explicit: payload
             .get("explicit")
             .and_then(value_as_bool)
             .unwrap_or(false),
         cover_url,
         release_date,
-        track_number: positive(payload.get("number")).map(|n| n as i32),
-        disc_number: positive(payload.get("disc_number")).map(|n| n as i32),
+        track_number: positive_i64(payload.get("number")).map(|n| n as i32),
+        disc_number: positive_i64(payload.get("disc_number")).map(|n| n as i32),
         alt_ids,
     })
 }
@@ -242,11 +239,10 @@ pub(crate) fn parse_metadata_album(payload: &Value) -> Option<AlbumMetadata> {
     let album_artist = metadata_artists(payload);
     let release_date = parse_metadata_date(payload.get("date"));
     let cover_url = parse_metadata_cover(payload);
-    let positive = |v: Option<&Value>| v.and_then(value_as_i64).filter(|&n| n > 0);
 
     let mut tracks = Vec::new();
     for disc in payload.get("disc")?.as_array()? {
-        let disc_number = positive(disc.get("number")).map(|n| n as i32);
+        let disc_number = positive_i64(disc.get("number")).map(|n| n as i32);
         let Some(disc_tracks) = disc.get("track").and_then(Value::as_array) else {
             continue;
         };
@@ -260,7 +256,7 @@ pub(crate) fn parse_metadata_album(payload: &Value) -> Option<AlbumMetadata> {
             let Ok(id) = spotify_id.to_base62() else {
                 continue;
             };
-            let track_number = positive(tr.get("number"))
+            let track_number = positive_i64(tr.get("number"))
                 .map(|n| n as i32)
                 .or(Some((idx + 1) as i32));
             let fallback = Track {
@@ -271,7 +267,7 @@ pub(crate) fn parse_metadata_album(payload: &Value) -> Option<AlbumMetadata> {
                     .unwrap_or_default(),
                 album: name.clone(),
                 album_artist: album_artist.clone(),
-                duration: positive(tr.get("duration")).unwrap_or(0),
+                duration: positive_i64(tr.get("duration")).unwrap_or(0),
                 explicit: tr.get("explicit").and_then(value_as_bool).unwrap_or(false),
                 cover_url: cover_url.clone(),
                 release_date: release_date.clone(),
@@ -724,6 +720,20 @@ mod tests {
         assert_eq!(fb.release_date.as_deref(), Some("1973-03-01"));
         assert_eq!(fb.track_number, Some(1));
         assert!(fb.explicit);
+
+        // Ads and podcast episodes must never fall through to their `uid` as a track ID.
+        let ad = parse_connect_state_snapshot(&json!({
+            "player_state": {
+                "is_paused": false,
+                "track": {
+                    "uri": "spotify:ad:abc123",
+                    "uid": "1234567890abcdef1234",
+                    "metadata": { "title": "SponsorMessageHere" }
+                }
+            }
+        }))
+        .expect("ad snapshot");
+        assert!(ad.current_track_uri.is_none());
     }
 
     #[test]

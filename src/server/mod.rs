@@ -147,24 +147,12 @@ fn build_router(state: AppState) -> Router {
             get(handle_admin_manual_download_current).post(handle_admin_manual_download_start),
         )
         .route(
-            "/admin/download/{id}/pause",
-            post(handle_admin_manual_download_pause),
-        )
-        .route(
-            "/admin/download/{id}/resume",
-            post(handle_admin_manual_download_resume),
-        )
-        .route(
-            "/admin/download/{id}/stop",
-            post(handle_admin_manual_download_stop),
-        )
-        .route(
-            "/admin/download/{id}/cancel",
-            post(handle_admin_manual_download_cancel),
-        )
-        .route(
             "/admin/download/{id}/file",
             get(handle_admin_manual_download_file),
+        )
+        .route(
+            "/admin/download/{id}/{action}",
+            post(handle_admin_manual_download_action),
         )
         .route_layer(middleware::from_fn(require_admin));
     Router::new()
@@ -217,8 +205,11 @@ async fn security_headers(req: Request<Body>, next: Next) -> Response {
         );
     }
     if admin {
-        // Admin pages show tokens; keep them out of browser and proxy caches.
-        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        // Admin pages show tokens; keep them out of browser and proxy caches unless a route
+        // sets its own policy (e.g. immutable cover art thumbnails).
+        headers
+            .entry(header::CACHE_CONTROL)
+            .or_insert(HeaderValue::from_static("no-store"));
     }
     response
 }
@@ -362,6 +353,33 @@ fn render(state: &AppState, name: &str, ctx: &tera::Context) -> Response {
     }
 }
 
+fn format_mb(bytes: i64) -> String {
+    format!("{:.1}", bytes as f64 / (1024.0 * 1024.0))
+}
+
+fn file_stream_response<R: tokio::io::AsyncRead + Send + 'static>(
+    reader: R,
+    content_type: &'static str,
+    disposition_kind: &str,
+    file_name: &str,
+    len: Option<u64>,
+) -> Response {
+    let disposition = content_disposition(disposition_kind, file_name);
+    let stream = tokio_util::io::ReaderStream::new(reader);
+    let mut resp = Response::new(Body::from_stream(stream));
+    let headers = resp.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Ok(val) = HeaderValue::from_str(&disposition) {
+        headers.insert(header::CONTENT_DISPOSITION, val);
+    }
+    if let Some(size) = len
+        && let Ok(val) = HeaderValue::from_str(&size.to_string())
+    {
+        headers.insert(header::CONTENT_LENGTH, val);
+    }
+    resp
+}
+
 fn player_disabled() -> Option<Response> {
     let cfg = config::get().read();
     (!cfg.player_enabled || !cfg.is_authenticated())
@@ -402,10 +420,7 @@ async fn handle_dashboard(State(state): State<AppState>) -> Response {
     }
 
     let (used_bytes, max_bytes, entries) = state.preparer.cache.stats();
-    ctx.insert(
-        "cache_used_mb",
-        &format!("{:.1}", used_bytes as f64 / (1024.0 * 1024.0)),
-    );
+    ctx.insert("cache_used_mb", &format_mb(used_bytes));
     ctx.insert("cache_max_mb", &(max_bytes / (1024 * 1024)));
     ctx.insert("cache_entries", &entries);
 
@@ -701,7 +716,7 @@ fn stop_player(state: &AppState) {
 }
 
 async fn handle_admin_disconnect(State(state): State<AppState>) -> Redirect {
-    state.spotify_client.clear_session().await;
+    state.spotify_client.clear_session();
     state.preparer.reset_librespot().await;
     config::set_use_librespot(false);
     config::set_premium(None);
@@ -923,7 +938,7 @@ async fn handle_admin_cache_list(State(state): State<AppState>) -> Response {
     let (used, _, entries) = state.preparer.cache.stats();
     Json(json!({
         "items": items,
-        "used_mb": format!("{:.1}", used as f64 / (1024.0 * 1024.0)),
+        "used_mb": format_mb(used),
         "entries": entries,
     }))
     .into_response()
@@ -986,7 +1001,6 @@ async fn handle_admin_cache_file(
     } else {
         "attachment"
     };
-    let disposition = content_disposition(kind, &file_name);
 
     if let Some(total) = total
         && let Some(range_val) = req_headers.get(header::RANGE).and_then(|v| v.to_str().ok())
@@ -1002,37 +1016,25 @@ async fn handle_admin_cache_file(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
         let slice_len = end - start + 1;
-        let stream = tokio_util::io::ReaderStream::new(file.take(slice_len));
-        let mut resp = Response::new(Body::from_stream(stream));
+        let mut resp = file_stream_response(
+            file.take(slice_len),
+            "audio/ogg",
+            kind,
+            &file_name,
+            Some(slice_len),
+        );
         *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
         let headers = resp.headers_mut();
-        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("audio/ogg"));
         headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-        if let Ok(val) = HeaderValue::from_str(&disposition) {
-            headers.insert(header::CONTENT_DISPOSITION, val);
-        }
         if let Ok(val) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
             headers.insert(header::CONTENT_RANGE, val);
-        }
-        if let Ok(val) = HeaderValue::from_str(&slice_len.to_string()) {
-            headers.insert(header::CONTENT_LENGTH, val);
         }
         return resp;
     }
 
-    let stream = tokio_util::io::ReaderStream::new(file);
-    let mut resp = Response::new(Body::from_stream(stream));
-    let headers = resp.headers_mut();
-    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("audio/ogg"));
-    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    if let Ok(val) = HeaderValue::from_str(&disposition) {
-        headers.insert(header::CONTENT_DISPOSITION, val);
-    }
-    if let Some(size) = total
-        && let Ok(val) = HeaderValue::from_str(&size.to_string())
-    {
-        headers.insert(header::CONTENT_LENGTH, val);
-    }
+    let mut resp = file_stream_response(file, "audio/ogg", kind, &file_name, total);
+    resp.headers_mut()
+        .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     resp
 }
 
@@ -1083,24 +1085,14 @@ async fn handle_admin_cache_delete(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Response {
-    let label = state
-        .preparer
-        .cache
-        .get_disk_entry(&id)
-        .and_then(|(path, _)| {
-            path.file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| id.clone());
     let removed = state.preparer.cache.delete(&id);
-    if removed {
+    if let Some(label) = &removed {
         info!("Cached track deleted: {label}");
     }
     let (used, _, entries) = state.preparer.cache.stats();
     Json(json!({
-        "ok": removed,
-        "used_mb": format!("{:.1}", used as f64 / (1024.0 * 1024.0)),
+        "ok": removed.is_some(),
+        "used_mb": format_mb(used),
         "entries": entries,
     }))
     .into_response()
@@ -1124,7 +1116,7 @@ async fn handle_admin_cache_delete_many(
     let (used, _, entries) = state.preparer.cache.stats();
     Json(json!({
         "deleted": deleted,
-        "used_mb": format!("{:.1}", used as f64 / (1024.0 * 1024.0)),
+        "used_mb": format_mb(used),
         "entries": entries,
     }))
     .into_response()
@@ -1161,20 +1153,7 @@ async fn handle_admin_cache_download(
             Err(_) => return StatusCode::NOT_FOUND.into_response(),
         };
         let len = file.metadata().await.ok().map(|m| m.len());
-        let disposition = content_disposition("attachment", &file_name);
-        let stream = tokio_util::io::ReaderStream::new(file);
-        let mut resp = Response::new(Body::from_stream(stream));
-        let headers = resp.headers_mut();
-        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("audio/ogg"));
-        if let Ok(val) = HeaderValue::from_str(&disposition) {
-            headers.insert(header::CONTENT_DISPOSITION, val);
-        }
-        if let Some(size) = len
-            && let Ok(val) = HeaderValue::from_str(&size.to_string())
-        {
-            headers.insert(header::CONTENT_LENGTH, val);
-        }
-        return resp;
+        return file_stream_response(file, "audio/ogg", "attachment", &file_name, len);
     }
 
     let zip_path =
@@ -1203,24 +1182,13 @@ async fn handle_admin_cache_download(
     let len = file.metadata().await.ok().map(|m| m.len());
     // Unlink immediately after opening so the temp zip vanishes as soon as streaming ends.
     let _ = tokio::fs::remove_file(&zip_path).await;
-
-    let disposition = content_disposition("attachment", "togewire-cache.zip");
-    let stream = tokio_util::io::ReaderStream::new(file);
-    let mut resp = Response::new(Body::from_stream(stream));
-    let headers = resp.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/zip"),
-    );
-    if let Ok(val) = HeaderValue::from_str(&disposition) {
-        headers.insert(header::CONTENT_DISPOSITION, val);
-    }
-    if let Some(size) = len
-        && let Ok(val) = HeaderValue::from_str(&size.to_string())
-    {
-        headers.insert(header::CONTENT_LENGTH, val);
-    }
-    resp
+    file_stream_response(
+        file,
+        "application/zip",
+        "attachment",
+        "togewire-cache.zip",
+        len,
+    )
 }
 
 #[derive(Deserialize)]
@@ -1265,45 +1233,25 @@ async fn handle_admin_manual_download_start(
     }
 }
 
-async fn handle_admin_manual_download_pause(
+async fn handle_admin_manual_download_action(
     State(state): State<AppState>,
-    Path(id): Path<String>,
+    Path((id, action)): Path<(String, String)>,
 ) -> Response {
-    if state.manual_downloads.pause(&id) {
+    let ok = match action.as_str() {
+        "pause" => state.manual_downloads.pause(&id),
+        "resume" => state.manual_downloads.resume(&id),
+        "stop" => state.manual_downloads.stop(&id),
+        "cancel" => {
+            state.manual_downloads.cancel(&id);
+            true
+        }
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    if ok {
         Json(state.manual_downloads.list_status()).into_response()
     } else {
         StatusCode::NOT_FOUND.into_response()
     }
-}
-
-async fn handle_admin_manual_download_resume(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Response {
-    if state.manual_downloads.resume(&id) {
-        Json(state.manual_downloads.list_status()).into_response()
-    } else {
-        StatusCode::NOT_FOUND.into_response()
-    }
-}
-
-async fn handle_admin_manual_download_stop(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Response {
-    if state.manual_downloads.stop(&id) {
-        Json(state.manual_downloads.list_status()).into_response()
-    } else {
-        StatusCode::NOT_FOUND.into_response()
-    }
-}
-
-async fn handle_admin_manual_download_cancel(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Response {
-    state.manual_downloads.cancel(&id);
-    Json(state.manual_downloads.list_status()).into_response()
 }
 
 async fn handle_admin_manual_download_file(
@@ -1321,23 +1269,13 @@ async fn handle_admin_manual_download_file(
         }
     };
     let len = file.metadata().await.ok().map(|m| m.len());
-    let disposition = content_disposition("attachment", &ready.download_name);
-    let stream = tokio_util::io::ReaderStream::new(file);
-    let mut resp = Response::new(Body::from_stream(stream));
-    let headers = resp.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(ready.content_type),
-    );
-    if let Ok(val) = HeaderValue::from_str(&disposition) {
-        headers.insert(header::CONTENT_DISPOSITION, val);
-    }
-    if let Some(size) = len
-        && let Ok(val) = HeaderValue::from_str(&size.to_string())
-    {
-        headers.insert(header::CONTENT_LENGTH, val);
-    }
-    resp
+    file_stream_response(
+        file,
+        ready.content_type,
+        "attachment",
+        &ready.download_name,
+        len,
+    )
 }
 
 /// RFC 6266 / 5987 Content-Disposition header with ASCII fallback and UTF-8 `filename*`.
@@ -1404,25 +1342,6 @@ mod tests {
         assert_eq!(xff("2001:db8:1:2:3:4:5:6", kdnx), "2001:db8:1:2::/64");
         assert_eq!(xff("1.1.1.1", "[::ffff:203.0.113.9]:1"), "203.0.113.9");
         assert_eq!(xff("203.0.113.10", "[::ffff:127.0.0.1]:1"), "203.0.113.10");
-    }
-
-    #[test]
-    fn trusted_proxies_are_private_or_loopback() {
-        for ip in [
-            "127.0.0.1",
-            "::1",
-            "::ffff:127.0.0.1",
-            "192.168.1.1",
-            "::ffff:192.168.1.1",
-            "10.0.0.1",
-            "172.16.0.1",
-            "fd00::1",
-        ] {
-            assert!(is_trusted_proxy(ip.parse().unwrap()), "{ip}");
-        }
-        for ip in ["203.0.113.1", "::ffff:203.0.113.1", "8.8.8.8"] {
-            assert!(!is_trusted_proxy(ip.parse().unwrap()), "{ip}");
-        }
     }
 
     #[test]

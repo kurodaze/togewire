@@ -43,7 +43,7 @@ pub struct LibrespotFetcher {
     spotify: SpotifyClient,
     cache: Arc<CacheManager>,
     session: TokioMutex<Option<Session>>,
-    cooldown_until: TokioMutex<Option<Instant>>,
+    cooldown_until: Mutex<Option<Instant>>,
     last_key_request: TokioMutex<Option<Instant>>,
     key_pace: Mutex<Duration>,
     /// Formats Spotify refused this session's account while granting another (FLAC without
@@ -83,7 +83,7 @@ impl LibrespotFetcher {
             spotify,
             cache,
             session: TokioMutex::new(None),
-            cooldown_until: TokioMutex::new(None),
+            cooldown_until: Mutex::new(None),
             last_key_request: TokioMutex::new(None),
             key_pace: Mutex::new(KEY_PACE_BURST),
             refused: Mutex::new(HashSet::new()),
@@ -94,7 +94,7 @@ impl LibrespotFetcher {
     /// Forget the session, e.g. once the Spotify account is disconnected.
     pub async fn reset(&self) {
         *self.session.lock().await = None;
-        *self.cooldown_until.lock().await = None;
+        *self.cooldown_until.lock() = None;
         *self.last_key_request.lock().await = None;
         *self.key_pace.lock() = KEY_PACE_BURST;
         self.refused.lock().clear();
@@ -128,14 +128,13 @@ impl LibrespotFetcher {
         if self
             .cooldown_until
             .lock()
-            .await
             .is_some_and(|until| Instant::now() < until)
         {
             return Err(Auth("librespot cooling down after auth failures".into()));
         }
         let res = fut.await;
         if let Err(Auth(_)) = res {
-            *self.cooldown_until.lock().await = Some(Instant::now() + AUTH_COOLDOWN);
+            *self.cooldown_until.lock() = Some(Instant::now() + AUTH_COOLDOWN);
             *self.session.lock().await = None;
         }
         res
@@ -146,11 +145,7 @@ impl LibrespotFetcher {
         track: &Track,
         to_disk: bool,
     ) -> Result<PathBuf, LibrespotError> {
-        let dest = if to_disk {
-            self.cache.track_path(track, "ogg")
-        } else {
-            self.cache.mem_track_path(track, "ogg")
-        };
+        let dest = self.cache.prepare_path(to_disk, track, "ogg");
         // Must end in a real media extension - ffmpeg ignores compound ".ogg.tmp".
         let dest_tmp = super::TempFile(dest.with_extension("tmp.ogg"));
         // Keep large decrypted FLACs out of /dev/shm (64 MB default in containers) when
@@ -179,24 +174,15 @@ impl LibrespotFetcher {
             .await
             .map_err(|e| Other(e.to_string()))?;
 
-        if to_disk {
-            self.cache.put(
-                &track.id,
-                &dest.to_string_lossy(),
-                &bitrate,
-                normalized,
-                "librespot",
-                track.duration,
-            );
-        } else {
-            self.cache.put_mem(
-                &track.id,
-                &dest.to_string_lossy(),
-                &bitrate,
-                normalized,
-                track.duration,
-            );
-        }
+        self.cache.store(
+            to_disk,
+            &track.id,
+            &dest.to_string_lossy(),
+            &bitrate,
+            normalized,
+            "librespot",
+            track.duration,
+        );
         Ok(dest)
     }
 
@@ -225,34 +211,18 @@ impl LibrespotFetcher {
                     super::write_tagged_flac(&raw_tmp.0, &dest_tmp.0, normalize, &audio_meta).await;
                 (dest, dest_tmp, res)
             }
-            (ManualDownloadQuality::Original, EncodedKind::OggVorbis) => {
-                let dest = crate::cache::unique_path(dir, &stem, "ogg");
-                let dest_tmp = super::TempFile(dest.with_extension("tmp.ogg"));
-                let res =
-                    super::write_cache_opus(&raw_tmp.0, &dest_tmp.0, None, normalize, &audio_meta)
-                        .await;
-                (dest, dest_tmp, res)
-            }
-            (ManualDownloadQuality::Original, EncodedKind::Other) => {
+            _ => {
+                let bitrate = match (quality, kind) {
+                    (ManualDownloadQuality::Original, EncodedKind::OggVorbis) => None,
+                    (ManualDownloadQuality::Original, _) => Some("192k"),
+                    (ManualDownloadQuality::Opus(br), _) => Some(br),
+                };
                 let dest = crate::cache::unique_path(dir, &stem, "ogg");
                 let dest_tmp = super::TempFile(dest.with_extension("tmp.ogg"));
                 let res = super::write_cache_opus(
                     &raw_tmp.0,
                     &dest_tmp.0,
-                    Some("192k"),
-                    normalize,
-                    &audio_meta,
-                )
-                .await;
-                (dest, dest_tmp, res)
-            }
-            (ManualDownloadQuality::Opus(br), _) => {
-                let dest = crate::cache::unique_path(dir, &stem, "ogg");
-                let dest_tmp = super::TempFile(dest.with_extension("tmp.ogg"));
-                let res = super::write_cache_opus(
-                    &raw_tmp.0,
-                    &dest_tmp.0,
-                    Some(br),
+                    bitrate,
                     normalize,
                     &audio_meta,
                 )
@@ -275,9 +245,9 @@ impl LibrespotFetcher {
             if elapsed >= KEY_BUCKET_REFILL_IDLE {
                 *self.key_pace.lock() = KEY_PACE_BURST;
             } else {
-                let pace = *self.key_pace.lock();
-                if elapsed < pace {
-                    tokio::time::sleep(pace - elapsed).await;
+                let wait = (*self.key_pace.lock()).checked_sub(elapsed);
+                if let Some(wait) = wait {
+                    tokio::time::sleep(wait).await;
                 }
             }
         }

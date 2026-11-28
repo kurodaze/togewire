@@ -43,9 +43,9 @@ struct Prefix {
 }
 
 impl Pipe {
-    fn new(backlog: usize) -> Self {
+    fn new() -> Self {
         Self {
-            tx: broadcast::channel(backlog).0,
+            tx: broadcast::channel(FILE_BACKLOG).0,
             shutdown: CancellationToken::new(),
             prefix: Arc::default(),
         }
@@ -105,7 +105,7 @@ impl StreamManager {
         Self {
             inner: Arc::new(Inner {
                 state: Mutex::new(State {
-                    pipe: Pipe::new(FILE_BACKLOG),
+                    pipe: Pipe::new(),
                     listeners: 0,
                     generation: 0,
                     playing_file: false,
@@ -191,7 +191,7 @@ impl StreamManager {
         let mut state = self.inner.state.lock();
         state.generation += 1;
         state.pipe.shutdown.cancel();
-        state.pipe = Pipe::new(FILE_BACKLOG);
+        state.pipe = Pipe::new();
         state.playing_file = playing_file;
         state.pipe.clone()
     }
@@ -213,15 +213,18 @@ impl StreamManager {
         let path = file_path.to_string();
         tokio::spawn(async move {
             let source = match artifact {
-                Some(variant) => prepare_stream_temp(&inner, &path, variant)
+                Some(variant) => prepare_stream_temp(&inner, &path, variant, &pipe.shutdown)
                     .await
                     .unwrap_or_else(|| PathBuf::from(&path)),
                 None => PathBuf::from(&path),
             };
+            if pipe.shutdown.is_cancelled() {
+                return;
+            }
             let res = match tokio::fs::File::open(&source).await {
                 Ok(file) => {
                     let reader = tokio::io::BufReader::with_capacity(64 * 1024, file);
-                    pump_ogg(reader, seek_ms, true, &pipe).await
+                    pump_ogg(reader, seek_ms, &pipe).await
                 }
                 Err(e) => Err(e),
             };
@@ -297,14 +300,9 @@ fn ogg_crc(data: &[u8]) -> u32 {
     })
 }
 
-/// Feed Ogg pages from `r` into `pipe` until EOF or the pipe is retired: header pages
-/// first (tags emptied), then from `seek_ms` on. Paced to real time when `pace` is true.
-async fn pump_ogg<R: AsyncRead + Unpin>(
-    mut r: R,
-    seek_ms: i64,
-    pace: bool,
-    pipe: &Pipe,
-) -> io::Result<()> {
+/// Feed Ogg pages from `r` into `pipe` paced to real time until EOF or the pipe is retired:
+/// header pages first (tags emptied), then from `seek_ms` on.
+async fn pump_ogg<R: AsyncRead + Unpin>(mut r: R, seek_ms: i64, pipe: &Pipe) -> io::Result<()> {
     let (mut head, mut tags_seq) = (None, 1u32.to_le_bytes());
     let mut page = loop {
         let page = read_ogg_page(&mut r)
@@ -334,7 +332,7 @@ async fn pump_ogg<R: AsyncRead + Unpin>(
 
     let started = Instant::now();
     loop {
-        if pace && page.granule != u64::MAX && page.granule > base {
+        if page.granule != u64::MAX && page.granule > base {
             let due = Duration::from_secs_f64((page.granule - base) as f64 / OPUS_RATE as f64)
                 .saturating_sub(BUFFER_AHEAD);
             if let Some(wait) = due.checked_sub(started.elapsed()) {
@@ -466,14 +464,24 @@ async fn prepare_stream_temp(
     inner: &Inner,
     file_path: &str,
     variant: TempArtifact,
+    shutdown: &CancellationToken,
 ) -> Option<PathBuf> {
     // 100ms poll (max 6s) for a concurrent prewarm of the same file rather than
     // racing it with a second build.
     for _ in 0..60 {
+        if shutdown.is_cancelled() {
+            return None;
+        }
         if !inner.prewarming.lock().contains(file_path) {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::select! {
+            () = shutdown.cancelled() => return None,
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+    }
+    if shutdown.is_cancelled() {
+        return None;
     }
     ensure_stream_temp(file_path, variant).await
 }
@@ -501,10 +509,10 @@ mod tests {
         ogg.extend(page(96_000, b"two seconds"));
         ogg.extend(page(u64::MAX, b"continued after seek"));
 
-        let pipe = Pipe::new(FILE_BACKLOG);
+        let pipe = Pipe::new();
         let (mut rx, prefix) = pipe.subscribe();
         assert!(prefix.is_empty());
-        pump_ogg(&ogg[..], 1500, true, &pipe).await.unwrap();
+        pump_ogg(&ogg[..], 1500, &pipe).await.unwrap();
 
         let headers = rx.recv().await.unwrap();
         assert!(headers.windows(8).any(|w| w == b"OpusHead"));
@@ -526,10 +534,6 @@ mod tests {
         assert_eq!(prefix, vec![headers, audio, cont]);
 
         assert_eq!(ogg_crc(b"123456789"), 0x89a1_897f);
-        assert!(
-            pump_ogg(&b"junk"[..], 0, false, &Pipe::new(FILE_BACKLOG))
-                .await
-                .is_err()
-        );
+        assert!(pump_ogg(&b"junk"[..], 0, &Pipe::new()).await.is_err());
     }
 }

@@ -47,7 +47,6 @@ a:hover{color:var(--text)}
 .section h2{font-size:1rem;font-weight:700}
 .section-body{font-size:.93rem;min-width:0}
 .section-body p{color:var(--muted)}
-.section-body>p+.field{margin-top:1rem}
 .saved{display:block;font-size:.85rem;font-weight:400;color:var(--dim)}
 .saved.is-ok{color:var(--live)}
 .saved.is-err{color:var(--danger)}

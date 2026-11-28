@@ -1,4 +1,5 @@
 use anyhow::{Result, bail};
+use parking_lot::Mutex;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -63,15 +64,15 @@ pub struct SpotifyClient {
 
 struct Inner {
     /// Cached access token and when it expires.
-    token_cache: TokioMutex<Option<(String, Instant)>>,
+    token_cache: Mutex<Option<(String, Instant)>>,
     /// Serialises token refresh so a simultaneous miss costs one request, not several.
     token_refresh: TokioMutex<()>,
     /// Global cooldown set from Retry-After responses.
-    rate_limit_until: TokioMutex<Option<Instant>>,
+    rate_limit_until: Mutex<Option<Instant>>,
     /// Cached spclient host from apresolve.
-    spclient_host_cache: TokioMutex<Option<(String, Instant)>>,
+    spclient_host_cache: Mutex<Option<(String, Instant)>>,
     /// Cached track metadata by track URI.
-    track_metadata_cache: TokioMutex<HashMap<String, CachedTrack>>,
+    track_metadata_cache: Mutex<HashMap<String, CachedTrack>>,
     /// Stable connect-state observer identifiers for this process.
     connect_observer_device_id: String,
     connect_connection_id: String,
@@ -87,11 +88,11 @@ impl Default for SpotifyClient {
     fn default() -> Self {
         Self {
             inner: Arc::new(Inner {
-                token_cache: TokioMutex::new(None),
+                token_cache: Mutex::new(None),
                 token_refresh: TokioMutex::new(()),
-                rate_limit_until: TokioMutex::new(None),
-                spclient_host_cache: TokioMutex::new(None),
-                track_metadata_cache: TokioMutex::new(HashMap::new()),
+                rate_limit_until: Mutex::new(None),
+                spclient_host_cache: Mutex::new(None),
+                track_metadata_cache: Mutex::new(HashMap::new()),
                 connect_observer_device_id: crate::random_hex(20),
                 connect_connection_id: crate::random_hex(16),
             }),
@@ -100,23 +101,23 @@ impl Default for SpotifyClient {
 }
 
 impl SpotifyClient {
-    pub async fn clear_cached_token(&self) {
-        *self.inner.token_cache.lock().await = None;
+    pub fn clear_cached_token(&self) {
+        *self.inner.token_cache.lock() = None;
     }
 
-    pub async fn clear_session(&self) {
-        self.clear_cached_token().await;
+    pub fn clear_session(&self) {
+        self.clear_cached_token();
         let _ = config::update(|cfg| cfg.spotify_auth = None);
     }
 
     /// Get a valid bearer token, refreshing if expired.
     pub async fn access_token(&self) -> Result<String> {
-        if let Some(cached) = self.cached_token().await {
+        if let Some(cached) = self.cached_token() {
             return Ok(cached);
         }
 
         let _refresh = self.inner.token_refresh.lock().await;
-        if let Some(cached) = self.cached_token().await {
+        if let Some(cached) = self.cached_token() {
             return Ok(cached);
         }
 
@@ -132,7 +133,7 @@ impl SpotifyClient {
                 .ok_or_else(|| anyhow::anyhow!("Spotify token expired and no refresh token"))?;
             self.refresh_oauth_token(&refresh).await?
         };
-        *self.inner.token_cache.lock().await = Some((
+        *self.inner.token_cache.lock() = Some((
             token.clone(),
             Instant::now() + Duration::from_secs(expires_in),
         ));
@@ -154,7 +155,7 @@ impl SpotifyClient {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
             if text.contains("invalid_grant") {
-                self.clear_session().await;
+                self.clear_session();
             }
             bail!("Spotify token refresh failed ({status}): {text}");
         }
@@ -171,8 +172,8 @@ impl SpotifyClient {
     }
 
     /// Cached token, treated as expired 60s early so callers never use a dying one.
-    async fn cached_token(&self) -> Option<String> {
-        let cache = self.inner.token_cache.lock().await;
+    fn cached_token(&self) -> Option<String> {
+        let cache = self.inner.token_cache.lock();
         let (token, expires) = cache.as_ref()?;
         (Instant::now() + Duration::from_mins(1) < *expires).then(|| token.clone())
     }
@@ -198,7 +199,7 @@ impl SpotifyClient {
             .map_err(|e| format!("invalid device auth JSON from Spotify: {e}"))
     }
 
-    /// One RFC 8628 §3.4 poll. `Ok(Err(status))` while the user has not approved yet:
+    /// One RFC 8628 §3.5 poll. `Ok(Err(status))` while the user has not approved yet:
     /// "pending", or "slow_down" when the client must add 5s to its interval.
     pub async fn poll_device_token(
         &self,
@@ -248,7 +249,7 @@ impl SpotifyClient {
             token.expires_in,
         )
         .map_err(|e| format!("failed to save auth tokens: {e}"))?;
-        self.clear_cached_token().await;
+        self.clear_cached_token();
         Ok(self.sync_librespot_for_subscription().await)
     }
 
@@ -425,7 +426,7 @@ impl SpotifyClient {
                 .await?;
 
             if response.status() == StatusCode::UNAUTHORIZED && attempt == 0 {
-                self.clear_cached_token().await;
+                self.clear_cached_token();
                 config::invalidate_spotify_access_token();
                 token = self.access_token().await?;
                 continue;
@@ -439,7 +440,7 @@ impl SpotifyClient {
                     .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
                     .unwrap_or(MIN_RATE_LIMIT_COOLDOWN_SECS)
                     .clamp(MIN_RATE_LIMIT_COOLDOWN_SECS, 120);
-                *self.inner.rate_limit_until.lock().await =
+                *self.inner.rate_limit_until.lock() =
                     Some(Instant::now() + Duration::from_secs(secs));
                 bail!("Spotify {what} rate limited; retry-after={secs}s");
             }
@@ -451,7 +452,12 @@ impl SpotifyClient {
                 );
             }
 
-            *self.inner.rate_limit_until.lock().await = None;
+            {
+                let mut rl = self.inner.rate_limit_until.lock();
+                if rl.is_some() {
+                    *rl = None;
+                }
+            }
             return Ok(response.json().await?);
         }
 
@@ -460,7 +466,7 @@ impl SpotifyClient {
 
     async fn resolve_spclient_host(&self) -> String {
         {
-            let cache = self.inner.spclient_host_cache.lock().await;
+            let cache = self.inner.spclient_host_cache.lock();
             if let Some((host, expires)) = &*cache
                 && Instant::now() < *expires
             {
@@ -480,7 +486,7 @@ impl SpotifyClient {
             .await
             .unwrap_or_else(|| SPCLIENT_DEFAULT_HOST.to_string());
         let expires = Instant::now() + Duration::from_secs(SPCLIENT_CACHE_SECS);
-        *self.inner.spclient_host_cache.lock().await = Some((host.clone(), expires));
+        *self.inner.spclient_host_cache.lock() = Some((host.clone(), expires));
         host
     }
 
@@ -761,7 +767,7 @@ impl SpotifyClient {
         }
 
         {
-            let cache = self.inner.track_metadata_cache.lock().await;
+            let cache = self.inner.track_metadata_cache.lock();
             if let Some((cached, retry)) = cache.get(uri)
                 && retry.is_none_or(|at| Instant::now() < at)
             {
@@ -779,7 +785,7 @@ impl SpotifyClient {
             }
         };
 
-        let mut cache = self.inner.track_metadata_cache.lock().await;
+        let mut cache = self.inner.track_metadata_cache.lock();
         // Cleared wholesale at the cap.
         if cache.len() > TRACK_METADATA_CACHE_MAX_ENTRIES {
             cache.clear();
@@ -806,7 +812,7 @@ impl SpotifyClient {
     }
 
     async fn wait_for_rate_limit_window(&self) {
-        let until = *self.inner.rate_limit_until.lock().await;
+        let until = *self.inner.rate_limit_until.lock();
         if let Some(remaining) = until.and_then(|u| u.checked_duration_since(Instant::now())) {
             tokio::time::sleep(remaining).await;
         }

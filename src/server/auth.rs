@@ -2,7 +2,6 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
@@ -18,12 +17,20 @@ const MAX_GLOBAL_SETUP_FAILURES: usize = 20;
 
 pub const SESSION_COOKIE: &str = "togewire_session";
 
-/// Client IP → (attempts, window start).
+struct SetupState {
+    token: String,
+    failures: usize,
+    /// Hash of the setup password awaiting its confirm step, so the page never echoes it back.
+    pending_hash: String,
+}
+
+/// Client IP -> (attempts, window start).
 static ATTEMPTS: LazyLock<Mutex<HashMap<String, (usize, Instant)>>> = LazyLock::new(Mutex::default);
-static SETUP_TOKEN: Mutex<String> = Mutex::new(String::new());
-static SETUP_FAILURES: AtomicUsize = AtomicUsize::new(0);
-/// Hash of the setup password awaiting its confirm step, so the page never echoes it back.
-static PENDING_HASH: Mutex<String> = Mutex::new(String::new());
+static SETUP: Mutex<SetupState> = Mutex::new(SetupState {
+    token: String::new(),
+    failures: 0,
+    pending_hash: String::new(),
+});
 /// Bounds concurrent bcrypt verifications so distributed login floods cannot peg all CPU cores.
 static BCRYPT_LIMIT: Semaphore = Semaphore::const_new(2);
 
@@ -112,23 +119,25 @@ pub fn generate_setup_token() -> String {
         .iter()
         .map(|b| CHARS[*b as usize % CHARS.len()] as char)
         .collect();
-    *SETUP_TOKEN.lock() = token.clone();
-    SETUP_FAILURES.store(0, Ordering::Relaxed);
+    let mut setup = SETUP.lock();
+    setup.token.clone_from(&token);
+    setup.failures = 0;
     token
 }
 
 #[must_use]
 pub fn is_setup_token_valid(token: &str) -> bool {
-    let mut stored = SETUP_TOKEN.lock();
-    if stored.is_empty() {
+    let mut setup = SETUP.lock();
+    if setup.token.is_empty() {
         return false;
     }
-    if bool::from(stored.as_bytes().ct_eq(token.as_bytes())) {
+    if bool::from(setup.token.as_bytes().ct_eq(token.as_bytes())) {
         return true;
     }
-    if SETUP_FAILURES.fetch_add(1, Ordering::Relaxed) + 1 >= MAX_GLOBAL_SETUP_FAILURES {
-        stored.clear();
-        PENDING_HASH.lock().clear();
+    setup.failures += 1;
+    if setup.failures >= MAX_GLOBAL_SETUP_FAILURES {
+        setup.token.clear();
+        setup.pending_hash.clear();
         tracing::warn!(
             "Setup token invalidated after {MAX_GLOBAL_SETUP_FAILURES} failed attempts; restart to generate a new one"
         );
@@ -137,18 +146,19 @@ pub fn is_setup_token_valid(token: &str) -> bool {
 }
 
 pub fn clear_setup_token() {
-    SETUP_TOKEN.lock().clear();
-    PENDING_HASH.lock().clear();
-    SETUP_FAILURES.store(0, Ordering::Relaxed);
+    let mut setup = SETUP.lock();
+    setup.token.clear();
+    setup.pending_hash.clear();
+    setup.failures = 0;
 }
 
 pub fn set_pending_hash(hash: String) {
-    *PENDING_HASH.lock() = hash;
+    SETUP.lock().pending_hash = hash;
 }
 
 #[must_use]
 pub fn take_pending_hash() -> String {
-    std::mem::take(&mut *PENDING_HASH.lock())
+    std::mem::take(&mut SETUP.lock().pending_hash)
 }
 
 #[cfg(test)]

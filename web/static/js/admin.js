@@ -1,4 +1,25 @@
 (function () {
+  const $ = (id) => document.getElementById(id);
+  const el = (tag, props = {}, ...children) => {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(props)) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2), v);
+      else if (k.startsWith("aria-") || k === "role" || k.startsWith("data-")) node.setAttribute(k, String(v));
+      else node[k] = v;
+    }
+    for (const c of children) {
+      if (c !== undefined && c !== null && c !== false && c !== "") node.append(c);
+    }
+    return node;
+  };
+  const triggerDownload = (href, filename = "") => {
+    const a = el("a", { href, download: filename, hidden: true });
+    document.body.append(a);
+    a.click();
+    a.remove();
+  };
+
   // Codes, not text, so a crafted link cannot show its own message here.
   const NOTICES = new Map([
     ["paired", "Paired with Spotify"],
@@ -99,27 +120,27 @@
     });
   }
 
-  const viewCacheBtn = document.getElementById("view-cache-btn");
-  const panelCache = document.getElementById("panel-cache");
+  const viewCacheBtn = $("view-cache-btn");
+  const panelCache = $("panel-cache");
   let openCachePanel = null;
   let leaveCachePanel = () => {};
   if (panelCache) {
-    const searchInput = document.getElementById("cache-search");
-    const qualityFilter = document.getElementById("cache-filter-quality");
-    const sourceFilter = document.getElementById("cache-filter-source");
-    const listEl = document.getElementById("cache-list");
-    const emptyEl = document.getElementById("cache-empty");
-    const summaryEl = document.getElementById("cache-panel-summary");
-    const usageTextEl = document.getElementById("storage-usage-text");
-    const previewEl = document.getElementById("cache-cover-preview");
-    const previewImg = document.getElementById("cache-cover-preview-img");
-    const selectionBar = document.getElementById("cache-selection-bar");
-    const selectAllBtn = document.getElementById("cache-select-all");
-    const selectionCountEl = document.getElementById("cache-selection-count");
-    const bulkDownloadBtn = document.getElementById("cache-bulk-download");
-    const bulkDeleteBtn = document.getElementById("cache-bulk-delete");
-    const bulkDownloadForm = document.getElementById("cache-bulk-download-form");
-    const bulkDownloadIdsInput = document.getElementById("cache-bulk-download-ids");
+    const searchInput = $("cache-search");
+    const qualityFilter = $("cache-filter-quality");
+    const sourceFilter = $("cache-filter-source");
+    const listEl = $("cache-list");
+    const emptyEl = $("cache-empty");
+    const summaryEl = $("cache-panel-summary");
+    const usageTextEl = $("storage-usage-text");
+    const previewEl = $("cache-cover-preview");
+    const previewImg = $("cache-cover-preview-img");
+    const selectionBar = $("cache-selection-bar");
+    const selectAllBtn = $("cache-select-all");
+    const selectionCountEl = $("cache-selection-count");
+    const bulkDownloadBtn = $("cache-bulk-download");
+    const bulkDeleteBtn = $("cache-bulk-delete");
+    const bulkDownloadForm = $("cache-bulk-download-form");
+    const bulkDownloadIdsInput = $("cache-bulk-download-ids");
 
     let cachedItems = [];
     let visibleItems = [];
@@ -144,51 +165,28 @@
     };
     const formatSource = (src) => {
       const key = normalizeSourceKey(src);
-      if (key === "spotify") return "Spotify";
-      if (key === "youtube") return "YouTube";
-      return src || "";
+      return key === "spotify" ? "Spotify" : key === "youtube" ? "YouTube" : src || "";
+    };
+
+    const setSelectOptions = (select, opts) => {
+      if (!select) return;
+      const current = select.value;
+      select.replaceChildren(...opts.map(([value, textContent]) => el("option", { value, textContent })));
+      select.value = opts.some(([v]) => v === current) ? current : "";
     };
 
     const syncFilterOptions = () => {
-      if (qualityFilter) {
-        const current = qualityFilter.value;
-        const rates = new Set();
-        for (const item of cachedItems) {
-          if (item.bitrate) rates.add(item.bitrate);
-        }
-        const sorted = [...rates].sort((a, b) => (parseInt(a, 10) || 0) - (parseInt(b, 10) || 0));
-        qualityFilter.replaceChildren();
-        const allOpt = document.createElement("option");
-        allOpt.value = "";
-        allOpt.textContent = "All qualities";
-        qualityFilter.append(allOpt);
-        for (const rate of sorted) {
-          const opt = document.createElement("option");
-          opt.value = rate;
-          opt.textContent = `${rate} Opus`;
-          qualityFilter.append(opt);
-        }
-        qualityFilter.value = rates.has(current) ? current : "";
+      const rates = [...new Set(cachedItems.map((x) => x.bitrate).filter(Boolean))].sort(
+        (a, b) => (parseInt(a, 10) || 0) - (parseInt(b, 10) || 0)
+      );
+      setSelectOptions(qualityFilter, [["", "All qualities"], ...rates.map((r) => [r, `${r} Opus`])]);
+
+      const present = new Set(cachedItems.map((x) => normalizeSourceKey(x.source) || "unknown"));
+      const srcOpts = [["", "All sources"]];
+      for (const [k, label] of [["spotify", "Spotify"], ["youtube", "YouTube"], ["unknown", "Unknown"]]) {
+        if (present.has(k)) srcOpts.push([k, label]);
       }
-      if (sourceFilter) {
-        const current = sourceFilter.value;
-        const present = new Set();
-        for (const item of cachedItems) {
-          present.add(normalizeSourceKey(item.source) || "unknown");
-        }
-        sourceFilter.replaceChildren();
-        const opts = [["", "All sources"]];
-        if (present.has("spotify")) opts.push(["spotify", "Spotify"]);
-        if (present.has("youtube")) opts.push(["youtube", "YouTube"]);
-        if (present.has("unknown")) opts.push(["unknown", "Unknown"]);
-        for (const [val, label] of opts) {
-          const opt = document.createElement("option");
-          opt.value = val;
-          opt.textContent = label;
-          sourceFilter.append(opt);
-        }
-        sourceFilter.value = opts.some(([v]) => v === current) ? current : "";
-      }
+      setSelectOptions(sourceFilter, srcOpts);
     };
 
     const syncUsageText = () => {
@@ -210,13 +208,10 @@
         searchInput.blur();
       }
       panelCache.classList.toggle("has-selection", hasSelection);
-      if (selectionBar) {
-        selectionBar.hidden = !hasSelection;
-      }
+      if (selectionBar) selectionBar.hidden = !hasSelection;
       if (listEl) {
         for (const row of listEl.children) {
-          const id = row.dataset.trackId;
-          const isSel = selectedIds.has(id);
+          const isSel = selectedIds.has(row.dataset.trackId);
           row.classList.toggle("is-selected", isSel);
           const cb = row.querySelector(".cache-row-check");
           if (cb) cb.checked = isSel;
@@ -260,8 +255,7 @@
         const anchorIdx = visibleItems.findIndex((x) => x.id === anchorId);
         const clickedIdx = visibleItems.findIndex((x) => x.id === id);
         if (anchorIdx !== -1 && clickedIdx !== -1) {
-          const start = Math.min(anchorIdx, clickedIdx);
-          const end = Math.max(anchorIdx, clickedIdx);
+          const [start, end] = anchorIdx < clickedIdx ? [anchorIdx, clickedIdx] : [clickedIdx, anchorIdx];
           for (let i = start; i <= end; i += 1) {
             if (anchorState) selectedIds.add(visibleItems[i].id);
             else selectedIds.delete(visibleItems[i].id);
@@ -285,18 +279,54 @@
       const pad = 12;
       const rect = anchor.getBoundingClientRect();
       let left = rect.right + 10;
-      if (left + size + pad > window.innerWidth) {
-        left = rect.left - size - 10;
-      }
+      if (left + size + pad > window.innerWidth) left = rect.left - size - 10;
       left = Math.max(pad, Math.min(left, window.innerWidth - size - pad));
-      let top = rect.top + rect.height / 2 - size / 2;
-      top = Math.max(pad, Math.min(top, window.innerHeight - size - pad));
+      const top = Math.max(
+        pad,
+        Math.min(rect.top + rect.height / 2 - size / 2, window.innerHeight - size - pad)
+      );
       previewEl.style.left = `${Math.round(left)}px`;
       previewEl.style.top = `${Math.round(top)}px`;
       previewEl.hidden = false;
       requestAnimationFrame(() => {
         if (!previewEl.hidden) previewEl.classList.add("is-visible");
       });
+    };
+
+    const deleteCacheIds = async (ids, singleRowBtn = null) => {
+      if (ids.length === 0) return;
+      const msg =
+        ids.length === 1
+          ? `Delete "${cachedItems.find((x) => x.id === ids[0])?.name || "track"}" from cache?`
+          : `Delete ${ids.length} cached tracks?`;
+      if (!confirm(msg)) return;
+      if (singleRowBtn) singleRowBtn.disabled = true;
+      else if (bulkDeleteBtn) bulkDeleteBtn.disabled = true;
+      try {
+        const res = singleRowBtn
+          ? await fetch(`/admin/cache/${encodeURIComponent(ids[0])}/delete`, { method: "POST" })
+          : await fetch("/admin/cache/delete-many", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ ids }),
+            });
+        if (redirectIfLoggedOut(res)) return;
+        if (!res.ok) throw new Error("delete failed");
+        const data = await res.json();
+        const removedSet = new Set(ids);
+        cachedItems = cachedItems.filter((x) => !removedSet.has(x.id));
+        for (const id of ids) selectedIds.delete(id);
+        if (!singleRowBtn) anchorId = null;
+        if (typeof data.used_mb === "string") cacheUsedMb = data.used_mb;
+        if (typeof data.entries === "number") cacheEntries = data.entries;
+        syncUsageText();
+        syncFilterOptions();
+        renderCacheList();
+      } catch {
+        if (singleRowBtn) singleRowBtn.disabled = false;
+        else syncSelectionUi();
+        alert(singleRowBtn ? "Couldn't delete cached track" : "Couldn't delete selected tracks");
+      }
     };
 
     const renderCacheList = () => {
@@ -309,10 +339,7 @@
         ? cachedItems.filter((item) => {
             if (q && !(item.name || "").toLowerCase().includes(q)) return false;
             if (quality && item.bitrate !== quality) return false;
-            if (source) {
-              const key = normalizeSourceKey(item.source) || "unknown";
-              if (key !== source) return false;
-            }
+            if (source && (normalizeSourceKey(item.source) || "unknown") !== source) return false;
             return true;
           })
         : cachedItems;
@@ -339,134 +366,128 @@
 
       const frag = document.createDocumentFragment();
       for (const item of filtered) {
-        const row = document.createElement("div");
-        row.className = "cache-row";
-        row.dataset.trackId = item.id;
-        row.setAttribute("role", "listitem");
-
-        const checkbox = document.createElement("input");
-        checkbox.type = "checkbox";
-        checkbox.className = "cache-row-check";
-        checkbox.checked = selectedIds.has(item.id);
-        checkbox.setAttribute("aria-label", `Select ${item.name}`);
-
-        row.addEventListener("click", (e) => {
-          if (e.target.closest(".cache-cover-link") || e.target.closest(".cache-row-actions")) {
-            return;
-          }
-          handleRowSelect(item.id, e.shiftKey);
-        });
-
-        const coverUrl = `/admin/cache/${encodeURIComponent(item.id)}/cover`;
-        const thumbUrl = `${coverUrl}?s=${encodeURIComponent(String(item.file_size || 0))}`;
-        const coverLink = document.createElement("a");
-        coverLink.className = "cache-cover-link";
-        coverLink.href = coverUrl;
-        coverLink.target = "_blank";
-        coverLink.rel = "noopener";
-        coverLink.title = "Open full cover art";
-        coverLink.setAttribute("aria-label", `Open cover art for ${item.name}`);
-
-        const img = document.createElement("img");
-        img.className = "cache-cover-img";
-        img.src = thumbUrl;
-        img.alt = "";
-        img.loading = "lazy";
-        img.decoding = "async";
-        img.addEventListener("load", () => {
-          coverLink.classList.add("is-loaded");
-        });
-        img.addEventListener("error", () => {
-          coverLink.classList.add("is-missing");
-          coverLink.removeAttribute("href");
-          coverLink.removeAttribute("title");
-        });
-
-        const fallback = document.createElement("span");
-        fallback.className = "cache-cover-fallback";
-        fallback.textContent = "♪";
-        fallback.setAttribute("aria-hidden", "true");
-        coverLink.append(img, fallback);
-
-        const openPreview = () => {
-          if (coverLink.classList.contains("is-loaded")) {
-            showPreview(coverLink, img.currentSrc || thumbUrl);
-          }
-        };
-        coverLink.addEventListener("mouseenter", openPreview);
-        coverLink.addEventListener("focusin", openPreview);
-        coverLink.addEventListener("mouseleave", hidePreview);
-        coverLink.addEventListener("blur", hidePreview);
-
-        const info = document.createElement("div");
-        info.className = "cache-row-info";
-        const nameEl = document.createElement("p");
-        nameEl.className = "cache-row-name";
-        nameEl.textContent = item.name;
-        nameEl.title = item.name;
-
+        const encId = encodeURIComponent(item.id);
+        const coverUrl = `/admin/cache/${encId}/cover`;
         const metaParts = [formatSize(item.file_size)];
         if (item.bitrate) metaParts.push(`${item.bitrate} Opus`);
         const srcLabel = formatSource(item.source);
         if (srcLabel) metaParts.push(srcLabel);
         if (item.normalized) metaParts.push("Normalized");
 
-        const metaEl = document.createElement("p");
-        metaEl.className = "cache-row-meta";
-        metaEl.textContent = metaParts.join(" · ");
-        info.append(nameEl, metaEl);
-
-        const actions = document.createElement("div");
-        actions.className = "cache-row-actions";
-
-        const playLink = document.createElement("a");
-        playLink.className = "btn btn-sm";
-        playLink.href = `/admin/cache/${encodeURIComponent(item.id)}/file?inline=1`;
-        playLink.target = "_blank";
-        playLink.rel = "noopener";
-        playLink.textContent = "Play";
-
-        const dlLink = document.createElement("a");
-        dlLink.className = "btn btn-sm";
-        dlLink.href = `/admin/cache/${encodeURIComponent(item.id)}/file`;
-        dlLink.download = item.file_name || "";
-        dlLink.textContent = "Download";
-
-        const delBtn = document.createElement("button");
-        delBtn.type = "button";
-        delBtn.className = "btn btn-sm btn-danger";
-        delBtn.textContent = "Delete";
-        delBtn.addEventListener("click", async () => {
-          if (!confirm(`Delete "${item.name}" from cache?`)) return;
-          delBtn.disabled = true;
-          try {
-            const res = await fetch(
-              `/admin/cache/${encodeURIComponent(item.id)}/delete`,
-              { method: "POST" }
-            );
-            if (redirectIfLoggedOut(res)) return;
-            if (!res.ok) throw new Error("delete failed");
-            const data = await res.json();
-            cachedItems = cachedItems.filter((x) => x.id !== item.id);
-            selectedIds.delete(item.id);
-            if (typeof data.used_mb === "string") cacheUsedMb = data.used_mb;
-            if (typeof data.entries === "number") cacheEntries = data.entries;
-            syncUsageText();
-            syncFilterOptions();
-            renderCacheList();
-          } catch {
-            delBtn.disabled = false;
-            alert("Couldn't delete cached track");
-          }
-        });
-
-        actions.append(playLink, dlLink, delBtn);
-        row.append(checkbox, coverLink, info, actions);
-        frag.append(row);
+        frag.append(
+          el(
+            "div",
+            { className: "cache-row", "data-track-id": item.id, role: "listitem" },
+            el("input", {
+              type: "checkbox",
+              className: "cache-row-check",
+              checked: selectedIds.has(item.id),
+              "aria-label": `Select ${item.name}`,
+            }),
+            el(
+              "a",
+              {
+                className: "cache-cover-link",
+                href: coverUrl,
+                target: "_blank",
+                rel: "noopener",
+                title: "Open full cover art",
+                "aria-label": `Open cover art for ${item.name}`,
+              },
+              el("img", {
+                className: "cache-cover-img",
+                src: `${coverUrl}?s=${encodeURIComponent(String(item.file_size || 0))}`,
+                alt: "",
+                loading: "lazy",
+                decoding: "async",
+              }),
+              el("span", { className: "cache-cover-fallback", textContent: "♪", "aria-hidden": "true" })
+            ),
+            el(
+              "div",
+              { className: "cache-row-info" },
+              el("p", { className: "cache-row-name", textContent: item.name, title: item.name }),
+              el("p", { className: "cache-row-meta", textContent: metaParts.join(" · ") })
+            ),
+            el(
+              "div",
+              { className: "cache-row-actions" },
+              el("a", {
+                className: "btn btn-sm",
+                href: `/admin/cache/${encId}/file?inline=1`,
+                target: "_blank",
+                rel: "noopener",
+                textContent: "Play",
+              }),
+              el("a", {
+                className: "btn btn-sm",
+                href: `/admin/cache/${encId}/file`,
+                download: item.file_name || "",
+                textContent: "Download",
+              }),
+              el("button", {
+                type: "button",
+                className: "btn btn-sm btn-danger cache-delete-btn",
+                textContent: "Delete",
+              })
+            )
+          )
+        );
       }
       listEl.append(frag);
       syncSelectionUi();
     };
+
+    if (listEl) {
+      listEl.addEventListener("click", (e) => {
+        const delBtn = e.target.closest(".cache-delete-btn");
+        if (delBtn) {
+          const id = delBtn.closest(".cache-row")?.dataset.trackId;
+          if (id) deleteCacheIds([id], delBtn);
+          return;
+        }
+        if (e.target.closest(".cache-cover-link, .cache-row-actions")) return;
+        const row = e.target.closest(".cache-row");
+        if (row) handleRowSelect(row.dataset.trackId, e.shiftKey);
+      });
+      listEl.addEventListener(
+        "load",
+        (e) => {
+          if (e.target.classList?.contains("cache-cover-img")) {
+            e.target.closest(".cache-cover-link")?.classList.add("is-loaded");
+          }
+        },
+        true
+      );
+      listEl.addEventListener(
+        "error",
+        (e) => {
+          if (e.target.classList?.contains("cache-cover-img")) {
+            const link = e.target.closest(".cache-cover-link");
+            if (link) {
+              link.classList.add("is-missing");
+              link.removeAttribute("href");
+              link.removeAttribute("title");
+            }
+          }
+        },
+        true
+      );
+      const openCoverPreview = (e) => {
+        const link = e.target.closest?.(".cache-cover-link.is-loaded");
+        if (!link) return;
+        const img = link.querySelector(".cache-cover-img");
+        showPreview(link, img?.currentSrc || img?.src);
+      };
+      const closeCoverPreview = (e) => {
+        const link = e.target.closest?.(".cache-cover-link.is-loaded");
+        if (link && !link.contains(e.relatedTarget)) hidePreview();
+      };
+      listEl.addEventListener("mouseover", openCoverPreview);
+      listEl.addEventListener("focusin", openCoverPreview);
+      listEl.addEventListener("mouseout", closeCoverPreview);
+      listEl.addEventListener("focusout", closeCoverPreview);
+    }
 
     const loadCacheList = async () => {
       if (listEl) {
@@ -505,10 +526,9 @@
       selectAllBtn.addEventListener("click", () => {
         if (visibleItems.length === 0) return;
         const allSelected = visibleItems.every((item) => selectedIds.has(item.id));
-        if (allSelected) {
-          for (const item of visibleItems) selectedIds.delete(item.id);
-        } else {
-          for (const item of visibleItems) selectedIds.add(item.id);
+        for (const item of visibleItems) {
+          if (allSelected) selectedIds.delete(item.id);
+          else selectedIds.add(item.id);
         }
         anchorId = null;
         syncSelectionUi();
@@ -521,13 +541,7 @@
         if (ids.length === 0) return;
         if (ids.length === 1) {
           const item = cachedItems.find((x) => x.id === ids[0]);
-          const a = document.createElement("a");
-          a.href = `/admin/cache/${encodeURIComponent(ids[0])}/file`;
-          a.download = (item && item.file_name) || "";
-          a.hidden = true;
-          document.body.append(a);
-          a.click();
-          a.remove();
+          triggerDownload(`/admin/cache/${encodeURIComponent(ids[0])}/file`, item?.file_name || "");
           return;
         }
         if (bulkDownloadForm && bulkDownloadIdsInput) {
@@ -538,37 +552,9 @@
     }
 
     if (bulkDeleteBtn) {
-      bulkDeleteBtn.addEventListener("click", async () => {
+      bulkDeleteBtn.addEventListener("click", () => {
         const ids = cachedItems.filter((x) => selectedIds.has(x.id)).map((x) => x.id);
-        if (ids.length === 0) return;
-        const msg =
-          ids.length === 1
-            ? `Delete "${cachedItems.find((x) => x.id === ids[0])?.name || "track"}" from cache?`
-            : `Delete ${ids.length} cached tracks?`;
-        if (!confirm(msg)) return;
-        bulkDeleteBtn.disabled = true;
-        try {
-          const res = await fetch("/admin/cache/delete-many", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ ids }),
-          });
-          if (redirectIfLoggedOut(res)) return;
-          if (!res.ok) throw new Error("delete failed");
-          const data = await res.json();
-          const removedSet = new Set(ids);
-          cachedItems = cachedItems.filter((x) => !removedSet.has(x.id));
-          for (const id of ids) selectedIds.delete(id);
-          anchorId = null;
-          if (typeof data.used_mb === "string") cacheUsedMb = data.used_mb;
-          if (typeof data.entries === "number") cacheEntries = data.entries;
-          syncUsageText();
-          syncFilterOptions();
-          renderCacheList();
-        } catch {
-          syncSelectionUi();
-          alert("Couldn't delete selected tracks");
-        }
+        deleteCacheIds(ids);
       });
     }
 
@@ -588,30 +574,21 @@
     };
 
     window.addEventListener("scroll", hidePreview, { passive: true });
-    if (searchInput) {
-      searchInput.addEventListener("input", renderCacheList);
-    }
-    if (qualityFilter) {
-      qualityFilter.addEventListener("change", renderCacheList);
-    }
-    if (sourceFilter) {
-      sourceFilter.addEventListener("change", renderCacheList);
-    }
+    searchInput?.addEventListener("input", renderCacheList);
+    qualityFilter?.addEventListener("change", renderCacheList);
+    sourceFilter?.addEventListener("change", renderCacheList);
   }
 
-  const disconnectForm = document.getElementById("disconnect-form");
-  if (disconnectForm) {
-    disconnectForm.addEventListener("submit", (e) => {
-      if (!confirm("Disconnect togewire from your Spotify account?")) e.preventDefault();
-    });
-  }
+  $("disconnect-form")?.addEventListener("submit", (e) => {
+    if (!confirm("Disconnect togewire from your Spotify account?")) e.preventDefault();
+  });
 
-  const manualDownloadForm = document.getElementById("manual-download-form");
-  const tabDashboard = document.getElementById("tab-dashboard");
-  const tabDownload = document.getElementById("tab-download");
-  const panelDashboard = document.getElementById("panel-dashboard");
-  const panelDownload = document.getElementById("panel-download");
-  const cacheBackBtn = document.getElementById("cache-back-btn");
+  const manualDownloadForm = $("manual-download-form");
+  const tabDashboard = $("tab-dashboard");
+  const tabDownload = $("tab-download");
+  const panelDashboard = $("panel-dashboard");
+  const panelDownload = $("panel-download");
+  const cacheBackBtn = $("cache-back-btn");
   let refreshCurrentJob = null;
   if (tabDashboard && tabDownload && panelDashboard && panelDownload) {
     const setActiveTab = (tab, updateHash = true) => {
@@ -634,52 +611,40 @@
         }
       }
       if (isDownload) {
-        if (refreshCurrentJob) refreshCurrentJob();
-        document.getElementById("manual-download-url")?.focus();
+        refreshCurrentJob?.();
+        $("manual-download-url")?.focus();
       } else if (isCache && openCachePanel) {
         openCachePanel();
       }
     };
     tabDashboard.addEventListener("click", () => setActiveTab("dashboard"));
     tabDownload.addEventListener("click", () => setActiveTab("download"));
-    if (viewCacheBtn && panelCache) {
-      viewCacheBtn.addEventListener("click", () => setActiveTab("cache"));
-    }
-    if (cacheBackBtn) {
-      cacheBackBtn.addEventListener("click", () => setActiveTab("dashboard"));
-    }
-    if (window.location.hash === "#download") {
-      setActiveTab("download", false);
-    } else if (window.location.hash === "#cache" && panelCache) {
-      setActiveTab("cache", false);
-    }
+    if (viewCacheBtn && panelCache) viewCacheBtn.addEventListener("click", () => setActiveTab("cache"));
+    cacheBackBtn?.addEventListener("click", () => setActiveTab("dashboard"));
+    if (window.location.hash === "#download") setActiveTab("download", false);
+    else if (window.location.hash === "#cache" && panelCache) setActiveTab("cache", false);
   }
   if (manualDownloadForm) {
-    const urlInput = document.getElementById("manual-download-url");
-    const sourceGroup = document.getElementById("manual-download-source-group");
-    const qualityGroup = document.getElementById("manual-download-quality-group");
-    const qualitySelect = document.getElementById("manual-download-quality");
-    const normalizeInput = document.getElementById("manual-download-normalize");
-    const downloadBtn = document.getElementById("manual-download-btn");
-    const errorEl = document.getElementById("manual-download-error");
-    const listEl = document.getElementById("manual-download-list");
+    const urlInput = $("manual-download-url");
+    const sourceGroup = $("manual-download-source-group");
+    const qualityGroup = $("manual-download-quality-group");
+    const qualitySelect = $("manual-download-quality");
+    const normalizeInput = $("manual-download-normalize");
+    const downloadBtn = $("manual-download-btn");
+    const errorEl = $("manual-download-error");
+    const listEl = $("manual-download-list");
 
     const isYoutubeUrl = (val) =>
       /(?:^|\/\/)(?:(?:www|m|music)\.)?(?:youtube\.com|youtu\.be)\//i.test(val.trim());
     const syncManualDownloadOptions = () => {
       const ytLink = urlInput ? isYoutubeUrl(urlInput.value) : false;
-      if (sourceGroup) {
-        sourceGroup.hidden = ytLink;
-      }
+      if (sourceGroup) sourceGroup.hidden = ytLink;
       if (qualityGroup) {
         const checkedSource = manualDownloadForm.querySelector('input[name="source"]:checked');
-        const usingYtdlp = ytLink || !checkedSource || checkedSource.value === "ytdlp";
-        qualityGroup.hidden = usingYtdlp;
+        qualityGroup.hidden = ytLink || !checkedSource || checkedSource.value === "ytdlp";
       }
     };
-    if (urlInput) {
-      urlInput.addEventListener("input", syncManualDownloadOptions);
-    }
+    urlInput?.addEventListener("input", syncManualDownloadOptions);
     manualDownloadForm.addEventListener("change", syncManualDownloadOptions);
     syncManualDownloadOptions();
 
@@ -706,10 +671,7 @@
     };
 
     const setHeaderLabel = (suffix) => {
-      if (!tabDownload) return;
-      tabDownload.textContent = suffix
-        ? `Direct download (${suffix})`
-        : "Direct download";
+      if (tabDownload) tabDownload.textContent = suffix ? `Direct download (${suffix})` : "Direct download";
     };
 
     const setFormError = (msg) => {
@@ -724,21 +686,11 @@
     const syncSubmitButton = () => {
       if (!downloadBtn) return;
       downloadBtn.disabled = submitting;
-      if (submitting) {
-        downloadBtn.textContent = "Adding...";
-      } else {
-        downloadBtn.textContent = hasPendingWork(currentJobs) ? "Add to queue" : "Start download";
-      }
-    };
-
-    const triggerFileSave = (jobId) => {
-      const a = document.createElement("a");
-      a.href = `/admin/download/${encodeURIComponent(jobId)}/file`;
-      a.download = "";
-      a.hidden = true;
-      document.body.append(a);
-      a.click();
-      a.remove();
+      downloadBtn.textContent = submitting
+        ? "Adding..."
+        : hasPendingWork(currentJobs)
+          ? "Add to queue"
+          : "Start download";
     };
 
     const updateTabBadge = (jobs) => {
@@ -748,15 +700,12 @@
       const errorCount = jobs.filter((j) => j.status === "error").length;
 
       if (active) {
-        let base;
-        if (active.status === "paused") {
-          base = "Paused";
-        } else if (active.total > 1) {
-          const step = Math.min(active.done + 1, active.total);
-          base = `${step}/${active.total}`;
-        } else {
-          base = "1/1";
-        }
+        const base =
+          active.status === "paused"
+            ? "Paused"
+            : active.total > 1
+              ? `${Math.min(active.done + 1, active.total)}/${active.total}`
+              : "1/1";
         setHeaderLabel(queuedCount > 0 ? `${base}, +${queuedCount}` : base);
       } else if (queuedCount > 0) {
         setHeaderLabel(`${queuedCount} queued`);
@@ -769,6 +718,11 @@
       }
     };
 
+    const applyJobsOrPoll = (data) => {
+      if (data && Array.isArray(data.jobs)) applyJobs(data.jobs);
+      else pollQueue();
+    };
+
     const postJobAction = async (jobId, action) => {
       try {
         const res = await fetch(
@@ -776,150 +730,104 @@
           { method: "POST" }
         );
         if (redirectIfLoggedOut(res)) return;
-        if (res.ok) {
-          const data = await res.json().catch(() => null);
-          if (data && Array.isArray(data.jobs)) {
-            applyJobs(data.jobs);
-          } else {
-            pollQueue();
-          }
-        }
+        if (res.ok) applyJobsOrPoll(await res.json().catch(() => null));
       } catch {
         /* ignore */
       }
     };
 
     const renderJobItem = (job, queuePos) => {
-      const item = document.createElement("div");
-      item.className = "manual-download-item";
-
-      if (job.title) {
-        const title = document.createElement("p");
-        title.className = "manual-download-title";
-        title.textContent = job.title;
-        item.append(title);
-      } else if (
-        job.input &&
-        (job.status === "queued" ||
-          job.status === "error" ||
-          ((job.status === "running" || job.status === "paused") && !job.current))
-      ) {
-        const inp = document.createElement("p");
-        inp.className = "manual-download-input";
-        inp.textContent = job.input;
-        inp.title = job.input;
-        item.append(inp);
-      }
-
-      if (job.details) {
-        const meta = document.createElement("p");
-        meta.className = "manual-download-meta";
-        meta.textContent = job.details;
-        item.append(meta);
-      }
-
-      const status = document.createElement("p");
-      status.className =
-        job.status === "error" ? "hint manual-download-status-error" : "hint";
+      const isActive = job.status === "running" || job.status === "paused";
+      let statusText = "";
       if (job.status === "queued") {
-        status.textContent = queuePos > 0 ? `Queued (#${queuePos})` : "Queued";
-      } else if (job.status === "running" || job.status === "paused") {
-        const verb = job.stopping
-          ? "Finishing"
-          : job.status === "paused"
-            ? "Paused"
-            : "Downloading";
-        if (job.total > 1) {
-          const step = Math.min(job.done + 1, job.total);
-          status.textContent = `${verb} (${step}/${job.total}): ${job.current || "..."}`;
-        } else {
-          status.textContent = job.current ? `${verb}: ${job.current}` : "Resolving link...";
-        }
+        statusText = queuePos > 0 ? `Queued (#${queuePos})` : "Queued";
+      } else if (isActive) {
+        const verb = job.stopping ? "Finishing" : job.status === "paused" ? "Paused" : "Downloading";
+        statusText =
+          job.total > 1
+            ? `${verb} (${Math.min(job.done + 1, job.total)}/${job.total}): ${job.current || "..."}`
+            : job.current
+              ? `${verb}: ${job.current}`
+              : "Resolving link...";
       } else if (job.status === "ready") {
         const skipNote = job.skipped > 0 ? ` (${job.skipped} skipped)` : "";
-        status.textContent = `Ready: ${job.filename || "download"}${skipNote}`;
+        statusText = `Ready: ${job.filename || "download"}${skipNote}`;
       } else if (job.status === "error") {
-        status.textContent = job.error || "Download failed";
+        statusText = job.error || "Download failed";
       }
-      item.append(status);
 
-      const actions = document.createElement("div");
-      actions.className = "actions";
+      const actionBtn = (textContent, cls, onclick) =>
+        el("button", { type: "button", className: `btn btn-sm ${cls}`.trim(), textContent, onclick });
+      const confirmCancel = (msg) => () => {
+        if (confirm(msg)) postJobAction(job.id, "cancel");
+      };
 
+      const actionEls = [];
       if (job.status === "queued") {
-        const removeBtn = document.createElement("button");
-        removeBtn.type = "button";
-        removeBtn.className = "btn btn-sm btn-danger";
-        removeBtn.textContent = "Remove";
-        removeBtn.addEventListener("click", () => postJobAction(job.id, "cancel"));
-        actions.append(removeBtn);
-      } else if (job.status === "running" || job.status === "paused") {
+        actionEls.push(actionBtn("Remove", "btn-danger", () => postJobAction(job.id, "cancel")));
+      } else if (isActive) {
         const paused = job.status === "paused";
         const stopping = !!job.stopping;
         if ((job.total > 1 || paused) && !stopping) {
-          const pauseBtn = document.createElement("button");
-          pauseBtn.type = "button";
-          pauseBtn.className = "btn btn-sm";
-          pauseBtn.textContent = paused ? "Resume" : "Pause";
-          pauseBtn.addEventListener("click", () =>
-            postJobAction(job.id, paused ? "resume" : "pause")
+          actionEls.push(
+            actionBtn(paused ? "Resume" : "Pause", "", () =>
+              postJobAction(job.id, paused ? "resume" : "pause")
+            )
           );
-          actions.append(pauseBtn);
         }
         if (job.total > 1) {
-          const stopBtn = document.createElement("button");
-          stopBtn.type = "button";
-          stopBtn.className = "btn btn-sm";
-          stopBtn.disabled = stopping;
-          stopBtn.textContent = stopping ? "Stopping..." : "Stop";
-          stopBtn.addEventListener("click", () => postJobAction(job.id, "stop"));
-          actions.append(stopBtn);
+          actionEls.push(
+            el("button", {
+              type: "button",
+              className: "btn btn-sm",
+              disabled: stopping,
+              textContent: stopping ? "Stopping..." : "Stop",
+              onclick: () => postJobAction(job.id, "stop"),
+            })
+          );
         }
-        const cancelBtn = document.createElement("button");
-        cancelBtn.type = "button";
-        cancelBtn.className = "btn btn-sm btn-danger";
-        cancelBtn.textContent = "Cancel";
-        cancelBtn.addEventListener("click", () => {
-          if (
-            confirm("Cancel this download and delete its temporary files from the server?")
-          ) {
-            postJobAction(job.id, "cancel");
-          }
-        });
-        actions.append(cancelBtn);
+        actionEls.push(
+          actionBtn(
+            "Cancel",
+            "btn-danger",
+            confirmCancel("Cancel this download and delete its temporary files from the server?")
+          )
+        );
       } else if (job.status === "ready") {
-        const saveBtn = document.createElement("a");
-        saveBtn.className = "btn btn-sm";
-        saveBtn.href = `/admin/download/${encodeURIComponent(job.id)}/file`;
-        saveBtn.download = "";
-        saveBtn.textContent = "Save to device";
-        actions.append(saveBtn);
-
-        const dismissBtn = document.createElement("button");
-        dismissBtn.type = "button";
-        dismissBtn.className = "btn btn-sm btn-danger";
-        dismissBtn.textContent = "Dismiss";
-        dismissBtn.addEventListener("click", () => {
-          if (
-            confirm("Dismiss this download and delete its temporary files from the server?")
-          ) {
-            postJobAction(job.id, "cancel");
-          }
-        });
-        actions.append(dismissBtn);
+        actionEls.push(
+          el("a", {
+            className: "btn btn-sm",
+            href: `/admin/download/${encodeURIComponent(job.id)}/file`,
+            download: "",
+            textContent: "Save to device",
+          }),
+          actionBtn(
+            "Dismiss",
+            "btn-danger",
+            confirmCancel("Dismiss this download and delete its temporary files from the server?")
+          )
+        );
       } else if (job.status === "error") {
-        const dismissBtn = document.createElement("button");
-        dismissBtn.type = "button";
-        dismissBtn.className = "btn btn-sm btn-danger";
-        dismissBtn.textContent = "Dismiss";
-        dismissBtn.addEventListener("click", () => postJobAction(job.id, "cancel"));
-        actions.append(dismissBtn);
+        actionEls.push(actionBtn("Dismiss", "btn-danger", () => postJobAction(job.id, "cancel")));
       }
 
-      if (actions.childElementCount > 0) {
-        item.append(actions);
-      }
-      return item;
+      const showInput =
+        !job.title &&
+        job.input &&
+        (job.status === "queued" || job.status === "error" || (isActive && !job.current));
+
+      return el(
+        "div",
+        { className: "manual-download-item" },
+        job.title && el("p", { className: "manual-download-title", textContent: job.title }),
+        showInput && el("p", { className: "manual-download-input", textContent: job.input, title: job.input }),
+        job.details && el("p", { className: "manual-download-meta", textContent: job.details }),
+        el("p", {
+          className: job.status === "error" ? "hint manual-download-status-error" : "hint",
+          textContent: statusText,
+        }),
+        actionEls.length > 0 && el("div", { className: "actions" }, ...actionEls)
+      );
     };
 
     const applyJobs = (jobs) => {
@@ -931,54 +839,41 @@
         const nextJson = JSON.stringify(currentJobs);
         if (nextJson !== lastRenderedJson) {
           lastRenderedJson = nextJson;
-          listEl.replaceChildren();
           let queuedIdx = 0;
-          for (const job of currentJobs) {
-            if (job.status === "queued") queuedIdx += 1;
-            listEl.append(renderJobItem(job, job.status === "queued" ? queuedIdx : 0));
-          }
+          listEl.replaceChildren(
+            ...currentJobs.map((job) => {
+              if (job.status === "queued") queuedIdx += 1;
+              return renderJobItem(job, job.status === "queued" ? queuedIdx : 0);
+            })
+          );
           listEl.hidden = currentJobs.length === 0;
         }
         for (const job of currentJobs) {
-          if (
-            job.status === "ready" &&
-            startedJobIds.has(job.id) &&
-            !autoSavedJobIds.has(job.id)
-          ) {
+          if (job.status === "ready" && startedJobIds.has(job.id) && !autoSavedJobIds.has(job.id)) {
             autoSavedJobIds.add(job.id);
-            triggerFileSave(job.id);
+            triggerDownload(`/admin/download/${encodeURIComponent(job.id)}/file`);
           }
         }
       }
 
-      if (hasPendingWork(currentJobs)) {
-        schedulePoll(1000);
-      } else {
-        stopPolling();
-      }
+      if (hasPendingWork(currentJobs)) schedulePoll(1000);
+      else stopPolling();
     };
 
     const pollQueue = async () => {
       try {
         const res = await fetch("/admin/download");
-        if (redirectIfLoggedOut(res)) return;
-        if (!res.ok) return;
+        if (redirectIfLoggedOut(res) || !res.ok) return;
         const data = await res.json().catch(() => null);
-        if (data && Array.isArray(data.jobs)) {
-          applyJobs(data.jobs);
-        }
+        if (data && Array.isArray(data.jobs)) applyJobs(data.jobs);
       } catch {
-        if (hasPendingWork(currentJobs)) {
-          schedulePoll(1500);
-        }
+        if (hasPendingWork(currentJobs)) schedulePoll(1500);
       }
     };
 
     // Reattach to queued, active, ready, or failed downloads on load or when opening the tab.
-    refreshCurrentJob = () => {
-      pollQueue();
-    };
-    refreshCurrentJob();
+    refreshCurrentJob = pollQueue;
+    pollQueue();
 
     manualDownloadForm.addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -1003,20 +898,14 @@
         });
         if (redirectIfLoggedOut(res)) return;
         const data = await res.json().catch(() => ({}));
-        if (!res.ok || !data.id) {
-          throw new Error(data.error || "Could not start download");
-        }
+        if (!res.ok || !data.id) throw new Error(data.error || "Could not start download");
         startedJobIds.add(data.id);
         if (urlInput) {
           urlInput.value = "";
           syncManualDownloadOptions();
           urlInput.focus();
         }
-        if (Array.isArray(data.jobs)) {
-          applyJobs(data.jobs);
-        } else {
-          pollQueue();
-        }
+        applyJobsOrPoll(data);
       } catch (err) {
         setFormError(err.message || "Could not start download");
       } finally {
@@ -1026,7 +915,7 @@
     });
   }
 
-  const startPairBtn = document.getElementById("start-pair-btn");
+  const startPairBtn = $("start-pair-btn");
   if (startPairBtn) {
     startPairBtn.addEventListener("click", async () => {
       startPairBtn.disabled = true;
